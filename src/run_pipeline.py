@@ -89,8 +89,7 @@ def run_prep_all_scenes(cfg: RI3DConfig):
         print("All scenes already prepared.")
         return
 
-    # --- Step 1: DUSt3R (load model once) ---
-    # Find scenes that still need step 1
+    # --- Step 1: DUSt3R ---
     need_step1 = [sc for sc in remaining
                   if not (sc.scene_output_dir() / "dust3r_poses.pt").exists()]
     if need_step1:

@@ -16,6 +16,14 @@ import matplotlib.pyplot as plt
 def extract(pairs_path: Path, out_dir: Path, per_page: int = 8,
             scene_name: str = "") -> None:
     pairs = torch.load(pairs_path, weights_only=False)
+    # Optional pair-type tags written alongside training_pairs.pt (one string
+    # per pair, e.g. "loo_blob", "loo_heavy", "loo_light", "l2o_trail").
+    tags_path = pairs_path.parent / "training_pair_tags.pt"
+    tags = torch.load(tags_path, weights_only=False) if tags_path.exists() else None
+    if tags is not None and len(tags) != len(pairs):
+        print(f"  WARN: {len(tags)} tags vs {len(pairs)} pairs — ignoring tags")
+        tags = None
+
     out_dir.mkdir(parents=True, exist_ok=True)
     n_total = len(pairs)
     n_pages = (n_total + per_page - 1) // per_page
@@ -28,13 +36,14 @@ def extract(pairs_path: Path, out_dir: Path, per_page: int = 8,
             axes = axes.reshape(-1, 1)
         for col, j in enumerate(range(start, end)):
             axes[0, col].imshow(pairs[j][0].numpy())
-            axes[0, col].set_title(f"Corrupted (pair {j})")
+            tag = f" [{tags[j]}]" if tags else ""
+            axes[0, col].set_title(f"Corrupted (pair {j}){tag}")
             axes[0, col].axis("off")
             axes[1, col].imshow(pairs[j][1].numpy())
             axes[1, col].set_title(f"Clean (pair {j})")
             axes[1, col].axis("off")
         fig.suptitle(
-            f"Leave-One-Out Pairs — {scene_name} "
+            f"Repair Training Pairs — {scene_name} "
             f"(page {page + 1}/{n_pages}, pairs {start}-{end - 1} of {n_total})"
         )
         out = out_dir / f"pairs_preview_{page:03d}.png"

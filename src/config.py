@@ -90,6 +90,16 @@ class RI3DConfig:
     loo_total_iters: int = 10000   # total iters for leave-one-out 3DGS
     loo_render_scale: float = 1.0     # LOO 3DGS training resolution scale (1.0 = full res)
 
+    # Leave-two-out (L2O) trail augmentation for repair training (step5).
+    # For each source view i, train a splat model on view i ALONE from view
+    # i's per-pixel init slice, then snapshot renders at every other source
+    # view j. With single-view supervision, splats drift in directions view i
+    # can't see; rendered at view j they appear as trails — same mechanism as
+    # the trail artifacts Stage 1 hits at novel views, except we have GT at j.
+    # Uses ONLY the 3 source views, no extra dataset images required.
+    repair_l2o_max_iters: int = 4000
+    repair_l2o_snapshot_iters: tuple = (100, 250, 500, 1000, 1500, 2000, 3000, 4000)
+
     # Inpainting model (RealFill-style full UNet fine-tune, per paper Sec 4.2, 8.2)
     inpainting_train_iters: int = 2000 # paper Sec 8.2: "fine-tune the model for 2000 iterations"
     inpainting_lr: float = 2e-5        # full UNet fine-tuning lr

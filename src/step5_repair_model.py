@@ -56,8 +56,9 @@ def generate_leave_one_out_data(cfg: RI3DConfig):
         )
 
     all_pairs = []
+    all_tags = []   # parallel to all_pairs: phase that produced each pair
 
-    
+
     w2c_all = torch.linalg.inv(poses).to(device)
     K_all = intrinsics.to(device)
 
@@ -172,6 +173,7 @@ def generate_leave_one_out_data(cfg: RI3DConfig):
                     r = blob_model.render(w2c_lo, K_lo, H, W)
                     corrupted = r["image"].clamp(0, 1).cpu()
                     all_pairs.append((corrupted, clean_cpu))
+                    all_tags.append(f"loo_blob/{left_out_idx}@{step}")
 
         del blob_model
         torch.cuda.empty_cache()
@@ -227,14 +229,105 @@ def generate_leave_one_out_data(cfg: RI3DConfig):
                     r = model.render(w2c_lo, K_lo, H, W)
                     corrupted = r["image"].clamp(0, 1).cpu()
                     all_pairs.append((corrupted, clean_cpu))
+                    phase = "loo_heavy" if step <= heavy_end else "loo_light"
+                    all_tags.append(f"{phase}/{left_out_idx}@{step}")
 
         del model
         torch.cuda.empty_cache()
 
+    # Augment with leave-two-out (L2O) trail pairs. For each source view i,
+    # train splats from view i's per-pixel init slice supervised on view i
+    # alone, then render at every other source view j. Splats drift in
+    # directions view i can't see; viewed from view j they appear as trails —
+    # same mechanism as Stage 1 novel-view trails, but with GT available at j.
+    # Uses ONLY the 3 source views, no extra dataset images required.
+    n_before = len(all_pairs)
+    generate_l2o_trail_pairs(
+        cfg, all_pairs, all_tags, gaussians_init,
+        w2c_all, K_all, loo_K_all,
+        gt_images_render, gt_gpu_loo,
+        per_view_offsets, loo_scene_scale,
+        loo_H, loo_W, H, W,
+    )
+    print(f"  L2O trail pairs: +{len(all_pairs) - n_before}")
+
     print(f"\nGenerated {len(all_pairs)} training pairs for scene {cfg.scene_name}")
     torch.save(all_pairs, data_dir / "training_pairs.pt")
+    torch.save(all_tags, data_dir / "training_pair_tags.pt")
     # Preview images are produced on-demand by src/extract_pairs.py.
     return all_pairs
+
+
+def generate_l2o_trail_pairs(cfg: RI3DConfig, all_pairs: list, all_tags: list,
+                               gaussians_init: dict,
+                               w2c_all, K_all, loo_K_all,
+                               gt_images_render: list, gt_gpu_loo: list,
+                               per_view_offsets: list, scene_scale: float,
+                               loo_H: int, loo_W: int, H: int, W: int):
+    """Leave-two-out trail pairs from a single source view's splat slice.
+
+    For each source view i:
+      - Init splats from view i's per-pixel slice ONLY (~1/N of the full init)
+      - Supervise on view i ALONE for cfg.repair_l2o_max_iters
+      - At each snapshot, render at every other source view j and pair with GT_j
+
+    Single-view supervision leaves splats unconstrained in directions view i
+    can't see, so they drift along view-i ray bundles. Viewed from view j
+    those drifted splats project as trails extending past actual surfaces —
+    the same mechanism producing Stage 1 novel-view trails, except j is a
+    source view where we have GT.
+
+    Pairs are appended to `all_pairs` in place.
+    """
+    from gaussian_trainer import GaussianModel
+
+    device = cfg.device
+    n_src = len(gt_gpu_loo)
+
+    snapshot_steps = sorted({int(s) for s in cfg.repair_l2o_snapshot_iters
+                              if int(s) < cfg.repair_l2o_max_iters})
+    if not snapshot_steps:
+        print("  L2O: no in-range snapshot iters, skipping")
+        return
+    max_step = max(snapshot_steps) + 1
+
+    n_pairs_expected = n_src * (n_src - 1) * len(snapshot_steps)
+    print(f"  L2O trails: {n_src} single-view trainings × {max_step} iters, "
+          f"{len(snapshot_steps)} snapshots × {n_src - 1} render targets each "
+          f"= {n_pairs_expected} pairs expected")
+
+    for i in range(n_src):
+        lo_start = per_view_offsets[i]
+        lo_end = per_view_offsets[i + 1]
+        single_init = {k: v[lo_start:lo_end] for k, v in gaussians_init.items()}
+
+        model = GaussianModel(single_init, device)
+        model.setup_optimizers(cfg)
+        strategy, strategy_state = model.setup_strategy(cfg, scene_scale=scene_scale)
+
+        for step in tqdm(range(max_step), desc=f"  L2O view {i}"):
+            result = model.render_for_optim(
+                w2c_all[i], loo_K_all[i], loo_H, loo_W,
+                strategy, strategy_state, step,
+                render_mode="RGB",
+            )
+            loss = F.l1_loss(result["image"], gt_gpu_loo[i])
+            loss.backward()
+            model.step_post_backward(step, result["meta"])
+            model.optimizer_step()
+
+            if step in snapshot_steps:
+                with torch.no_grad():
+                    for j in range(n_src):
+                        if j == i:
+                            continue
+                        r = model.render(w2c_all[j], K_all[j], H, W)
+                        corrupted = r["image"].clamp(0, 1).cpu()
+                        all_pairs.append((corrupted, gt_images_render[j]))
+                        all_tags.append(f"l2o_trail/{i}->{j}@{step}")
+
+        del model
+        torch.cuda.empty_cache()
 
 
 def generate_all_scenes_data(cfg: RI3DConfig):
@@ -247,14 +340,19 @@ def generate_all_scenes_data(cfg: RI3DConfig):
             output_dir=cfg.output_dir, n_views=cfg.n_views,
             device=cfg.device, dtype=cfg.dtype,
         )
-        
+
         if not (scene_cfg.scene_output_dir() / "init_gaussians.pt").exists():
             print(f"  Skipping {scene_dir.name}: run steps 1-4 first")
             continue
-        
-        if (scene_cfg.scene_output_dir() / "repair_training_data" / "training_pairs.pt").exists():
-            print(f"  Skipping {scene_dir.name}: training pairs already exist")
+
+        if not _pairs_are_stale(scene_cfg):
+            print(f"  Skipping {scene_dir.name}: training pairs already current")
             continue
+
+        pairs_path = scene_cfg.scene_output_dir() / "repair_training_data" / "training_pairs.pt"
+        if pairs_path.exists():
+            print(f"  {scene_dir.name}: existing pairs are pre-L2O — regenerating")
+            pairs_path.unlink()
         generate_leave_one_out_data(scene_cfg)
 
 
@@ -701,9 +799,34 @@ def test_repair_model(cfg: RI3DConfig):
     print(f"Saved repair test results to {test_dir}")
 
 
+def _pairs_are_stale(cfg: RI3DConfig) -> bool:
+    """True iff training_pairs.pt is missing, lacks tags, or contains
+    pre-L2O 'novel_target/' tags from an earlier pipeline version.
+
+    Pre-L2O runs wrote novel_target pairs that depended on extra dataset
+    images; the new L2O setup uses only the 3 source views, so those legacy
+    pairs are obsolete and must be regenerated.
+    """
+    data_dir = cfg.scene_output_dir() / "repair_training_data"
+    pairs = data_dir / "training_pairs.pt"
+    tags_path = data_dir / "training_pair_tags.pt"
+    if not pairs.exists():
+        return True
+    if not tags_path.exists():
+        return True
+    tags = torch.load(tags_path, weights_only=False)
+    if any(isinstance(t, str) and t.startswith("novel_target/") for t in tags):
+        return True
+    return False
+
+
 def run_step5(cfg: RI3DConfig, shared_components=None):
     """Full step 5 for a single scene: generate data, train, test."""
-    if not (cfg.scene_output_dir() / "repair_training_data" / "training_pairs.pt").exists():
+    if _pairs_are_stale(cfg):
+        pairs_path = cfg.scene_output_dir() / "repair_training_data" / "training_pairs.pt"
+        if pairs_path.exists():
+            print(f"  existing pairs are pre-L2O — regenerating")
+            pairs_path.unlink()
         generate_leave_one_out_data(cfg)
     train_repair_model(cfg, shared_components=shared_components)
     test_repair_model(cfg)
