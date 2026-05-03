@@ -7,7 +7,6 @@ Outputs per scene:
   - outputs/<scene>/dust3r_confidence/     per-view confidence maps
   - outputs/<scene>/dust3r_pointcloud.ply  combined point cloud
 """
-import sys
 import argparse
 from pathlib import Path
 import numpy as np

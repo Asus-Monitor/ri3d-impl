@@ -24,13 +24,10 @@ import matplotlib.pyplot as plt
 
 from config import RI3DConfig
 
-random.seed(42)
 
 def generate_random_mask(H: int, W: int, min_ratio: float = 0.15,
                           max_ratio: float = 0.5) -> np.ndarray:
-    """Generate a random rectangular mask for testing.
-    Returns binary mask where 1 = masked (to inpaint), 0 = visible.
-    """
+    """Generate a random rectangular mask. 1 = masked (to inpaint), 0 = visible."""
     mask = np.zeros((H, W), dtype=np.float32)
     n_rects = random.randint(1, 4)
     for _ in range(n_rects):
@@ -39,6 +36,23 @@ def generate_random_mask(H: int, W: int, min_ratio: float = 0.15,
         y = random.randint(0, H - h)
         x = random.randint(0, W - w)
         mask[y:y+h, x:x+w] = 1.0
+    return mask
+
+
+def random_mask_torch(side: int, device, dtype, min_ratio: float = 0.1,
+                       max_ratio: float = 0.8) -> torch.Tensor:
+    """Random rect-union mask as a (1, 1, side, side) tensor for training.
+
+    Same shape semantics as generate_random_mask but returns a torch tensor
+    on `device` with the requested `dtype`, for in-place training-loop use.
+    """
+    mask = torch.zeros(1, 1, side, side, device=device, dtype=dtype)
+    for _ in range(random.randint(1, 4)):
+        rh = int(side * random.uniform(min_ratio, max_ratio))
+        rw = int(side * random.uniform(min_ratio, max_ratio))
+        ry = random.randint(0, side - rh)
+        rx = random.randint(0, side - rw)
+        mask[:, :, ry:ry+rh, rx:rx+rw] = 1.0
     return mask
 
 
@@ -83,6 +97,8 @@ def train_inpainting_model(cfg: RI3DConfig, shared_components=None):
     )
     from transformers import CLIPTextModel, CLIPTokenizer
 
+    random.seed(42)
+
     model_dir = cfg.scene_output_dir() / "inpainting_model"
     model_dir.mkdir(parents=True, exist_ok=True)
 
@@ -126,9 +142,8 @@ def train_inpainting_model(cfg: RI3DConfig, shared_components=None):
     
     
     
-    torch.backends.cudnn.benchmark = True
     vae.eval()
-    latent_crop = 64  
+    latent_crop = 64
     scale = vae.config.scaling_factor
 
     img_tensors_gpu = []    
@@ -199,8 +214,8 @@ def train_inpainting_model(cfg: RI3DConfig, shared_components=None):
         if actual_bs <= 0:
             break
 
-        # Inlined bs=1 fast path (the 8 GB regime).
-        if actual_bs == 1:
+        def _sample_one():
+            """Pick image, sample 512 crop, build mask, return per-sample tensors."""
             idx = random.randint(0, n_images - 1)
             img_t = img_tensors_gpu[idx]
             full_lat = clean_latents_gpu[idx]
@@ -209,49 +224,17 @@ def train_inpainting_model(cfg: RI3DConfig, shared_components=None):
             y0 = random.randint(0, max(0, (h - 512) // 8)) * 8
             lx, ly = x0 // 8, y0 // 8
             crop = img_t[:, y0:y0+512, x0:x0+512].unsqueeze(0)
-            clean_lat_b = full_lat[:, ly:ly+latent_crop, lx:lx+latent_crop].unsqueeze(0)
+            cl = full_lat[:, ly:ly+latent_crop, lx:lx+latent_crop].unsqueeze(0)
+            mask = random_mask_torch(512, device, dtype)
+            mask_lat = F.interpolate(mask, size=(latent_crop, latent_crop), mode="nearest")
+            return crop * (1 - mask), mask_lat, cl
 
-            mask = torch.zeros(1, 1, 512, 512, device=device, dtype=dtype)
-            for _r in range(random.randint(1, 4)):
-                rh = int(512 * random.uniform(0.1, 0.8))
-                rw = int(512 * random.uniform(0.1, 0.8))
-                ry = random.randint(0, 512 - rh)
-                rx = random.randint(0, 512 - rw)
-                mask[:, :, ry:ry+rh, rx:rx+rw] = 1.0
-
-            masked_img_b = crop * (1 - mask)
-            mask_lat_b = F.interpolate(mask, size=(latent_crop, latent_crop), mode="nearest")
-            noise_b = torch.randn_like(clean_lat_b)
-            t_b = torch.randint(0, max_t, (1,), device=device).long()
-        else:
-            clean_lats, masked_imgs, mask_lats, noises, ts = [], [], [], [], []
-            for _ in range(actual_bs):
-                idx = random.randint(0, n_images - 1)
-                img_t = img_tensors_gpu[idx]
-                full_lat = clean_latents_gpu[idx]
-                _, h, w = img_t.shape
-                x0 = random.randint(0, max(0, (w - 512) // 8)) * 8
-                y0 = random.randint(0, max(0, (h - 512) // 8)) * 8
-                lx, ly = x0 // 8, y0 // 8
-                crop = img_t[:, y0:y0+512, x0:x0+512].unsqueeze(0)
-                cl = full_lat[:, ly:ly+latent_crop, lx:lx+latent_crop].unsqueeze(0)
-                mask = torch.zeros(1, 1, 512, 512, device=device, dtype=dtype)
-                for _r in range(random.randint(1, 4)):
-                    rh = int(512 * random.uniform(0.1, 0.8))
-                    rw = int(512 * random.uniform(0.1, 0.8))
-                    ry = random.randint(0, 512 - rh)
-                    rx = random.randint(0, 512 - rw)
-                    mask[:, :, ry:ry+rh, rx:rx+rw] = 1.0
-                masked_imgs.append(crop * (1 - mask))
-                mask_lats.append(F.interpolate(mask, size=(latent_crop, latent_crop), mode="nearest"))
-                clean_lats.append(cl)
-                noises.append(torch.randn_like(cl))
-                ts.append(torch.randint(0, max_t, (1,), device=device).long())
-            clean_lat_b = torch.cat(clean_lats)
-            masked_img_b = torch.cat(masked_imgs)
-            mask_lat_b = torch.cat(mask_lats)
-            noise_b = torch.cat(noises)
-            t_b = torch.cat(ts)
+        crops, mask_lats, clean_lats = zip(*[_sample_one() for _ in range(actual_bs)])
+        masked_img_b = torch.cat(crops)
+        mask_lat_b = torch.cat(mask_lats)
+        clean_lat_b = torch.cat(clean_lats)
+        noise_b = torch.randn_like(clean_lat_b)
+        t_b = torch.randint(0, max_t, (actual_bs,), device=device).long()
 
         with torch.no_grad():
             masked_lat_b = vae.encode(masked_img_b * 2 - 1).latent_dist.sample() * scale

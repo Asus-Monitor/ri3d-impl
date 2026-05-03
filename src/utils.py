@@ -20,6 +20,20 @@ import matplotlib.pyplot as plt
 from config import RI3DConfig
 
 
+def archive_dir(path: Path) -> Path | None:
+    """If `path` exists, rename it to `path.N` for the next free N. Returns the new path."""
+    path = Path(path)
+    if not path.exists():
+        return None
+    n = 1
+    while True:
+        candidate = path.with_name(f"{path.name}.{n}")
+        if not candidate.exists():
+            path.rename(candidate)
+            return candidate
+        n += 1
+
+
 def save_depth_vis(depth: np.ndarray, path: Path, title: str = ""):
     """Save a depth map as a colorized PNG.
 
@@ -39,26 +53,39 @@ def save_depth_vis(depth: np.ndarray, path: Path, title: str = ""):
     plt.close(fig)
 
 
+def _diffusion_target_size(H: int, W: int, target_short_side: int = 512) -> tuple[int, int]:
+    """Compute (pipe_h, pipe_w) for a (H, W) image, multiples of 8."""
+    if H <= W:
+        pipe_h = target_short_side
+        pipe_w = int(W * target_short_side / H)
+    else:
+        pipe_w = target_short_side
+        pipe_h = int(H * target_short_side / W)
+    return (pipe_h // 8) * 8, (pipe_w // 8) * 8
+
+
 def prepare_for_pipeline(image: Image.Image, target_short_side: int = 512) -> tuple[Image.Image, int, int]:
-    """Resize preserving aspect ratio for diffusion pipeline input.
+    """Resize a PIL image preserving aspect ratio for diffusion pipeline input.
 
     Per paper (Sec 4.2): "resize the input images during fine-tuning so that
-    their smallest dimension (typically height) is 512 pixels".
-    Dims are rounded to multiples of 8 for VAE latent alignment.
+    their smallest dimension (typically height) is 512 pixels". Dims are
+    rounded to multiples of 8 for VAE latent alignment.
 
     Returns (resized_pil, pipe_h, pipe_w).
     """
     W_orig, H_orig = image.size
-    if H_orig <= W_orig:
-        pipe_h = target_short_side
-        pipe_w = int(W_orig * target_short_side / H_orig)
-    else:
-        pipe_w = target_short_side
-        pipe_h = int(H_orig * target_short_side / W_orig)
-    pipe_h = (pipe_h // 8) * 8
-    pipe_w = (pipe_w // 8) * 8
-    resized = image.resize((pipe_w, pipe_h), Image.LANCZOS)
-    return resized, pipe_h, pipe_w
+    pipe_h, pipe_w = _diffusion_target_size(H_orig, W_orig, target_short_side)
+    return image.resize((pipe_w, pipe_h), Image.LANCZOS), pipe_h, pipe_w
+
+
+def prepare_tensor_for_pipeline(img_chw: torch.Tensor, target_short_side: int = 512) -> torch.Tensor:
+    """Resize a (C, H, W) tensor for diffusion pipeline input. Multiples of 8."""
+    _, H, W = img_chw.shape
+    pipe_h, pipe_w = _diffusion_target_size(H, W, target_short_side)
+    return F.interpolate(
+        img_chw.unsqueeze(0), size=(pipe_h, pipe_w),
+        mode="bilinear", align_corners=False,
+    ).squeeze(0)
 
 
 def estimate_mono_depth(image_tensor: torch.Tensor, cfg: RI3DConfig) -> torch.Tensor:
@@ -122,17 +149,16 @@ def load_gt_images(image_paths: list[str], H: int, W: int,
 
 def load_mono_depths(out_dir: Path, n_images: int,
                      device: str = "cuda") -> list[torch.Tensor]:
-    """Load mono depths with convention correction (inverse depth -> proper depth).
+    """Load mono depths and convert to proper depth (larger = farther).
 
-    Uses DUSt3R depth as reference to detect and fix the convention.
+    Step 2 saves Depth Anything V2 output as-is (inverse depth / disparity);
+    invert here so callers see the same convention as rendered/DUSt3R depth.
     """
-    from gaussian_trainer import ensure_depth_convention
-
     mono_depths = []
     for i in range(n_images):
-        md = torch.load(out_dir / "mono_depths" / f"mono_depth_{i:03d}.pt", weights_only=True)
-        dust3r_d = torch.load(out_dir / "dust3r_depths" / f"depth_{i:03d}.pt", weights_only=True)
-        md = ensure_depth_convention(md.float(), dust3r_d.float())
+        md = torch.load(out_dir / "mono_depths" / f"mono_depth_{i:03d}.pt",
+                         weights_only=True).float()
+        md = 1.0 / (md + 1e-6)
         mono_depths.append(md.to(device))
     return mono_depths
 
@@ -142,3 +168,58 @@ def compute_scene_scale(poses: torch.Tensor) -> float:
     cam_positions = poses[:, :3, 3]
     scale = (cam_positions - cam_positions.mean(dim=0)).norm(dim=1).mean().item()
     return max(scale, 0.1)
+
+
+def compute_camera_weights(novel_c2w: torch.Tensor,
+                            input_c2w: torch.Tensor) -> torch.Tensor:
+    """λ_j weights for M novel cams against N input cams: closer → higher weight.
+
+    Vectorized over all novel cameras at once.
+
+    Args:
+        novel_c2w: (M, 4, 4)
+        input_c2w: (N, 4, 4)
+    Returns:
+        weights: (M,) in [0.1, 1.0]
+    """
+    novel_pos = novel_c2w[:, :3, 3]            # (M, 3)
+    input_pos = input_c2w[:, :3, 3]            # (N, 3)
+    # Pairwise distances (M, N)
+    dists = (input_pos.unsqueeze(0) - novel_pos.unsqueeze(1)).norm(dim=-1)
+    min_dist = dists.min(dim=1).values         # (M,)
+    mean_dist = dists.mean(dim=1)              # (M,)
+    weights = torch.exp(-min_dist / (mean_dist + 1e-8))
+    return weights.clamp(0.1, 1.0)
+
+
+def load_scene_data(cfg: RI3DConfig):
+    """Load the per-scene tensors shared by stage1/stage2 optimization.
+
+    Returns dict with: image_paths, poses, intrinsics, n_images, H, W,
+    gt_images, mono_depths, out_dir.
+    """
+    out_dir = cfg.scene_output_dir()
+    device = cfg.device
+
+    image_paths = cfg.load_image_paths()
+    poses = torch.load(out_dir / "dust3r_poses.pt", weights_only=True).float().to(device)
+    intrinsics = torch.load(out_dir / "dust3r_intrinsics.pt", weights_only=True).float().to(device)
+    n_images = len(image_paths)
+
+    fused_depth_0 = torch.load(out_dir / "fused_depths" / "fused_depth_000.pt", weights_only=True)
+    H, W = fused_depth_0.shape
+
+    gt_images = load_gt_images(image_paths, H, W, device)
+    mono_depths = load_mono_depths(out_dir, n_images, device)
+
+    return {
+        "out_dir": out_dir,
+        "image_paths": image_paths,
+        "poses": poses,
+        "intrinsics": intrinsics,
+        "n_images": n_images,
+        "H": H,
+        "W": W,
+        "gt_images": gt_images,
+        "mono_depths": mono_depths,
+    }

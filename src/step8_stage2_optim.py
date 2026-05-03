@@ -1,15 +1,21 @@
 """Step 8: Stage 2 Optimization — inpaint missing regions and finalize.
 
-Per the paper (Sec 4.3, Stage 2):
-  1. Select K non-overlapping novel views with missing regions
-  2. Inpaint missing areas using personalized inpainting model
-  3. Project inpainted content into 3D using monocular depth + alignment
-  4. Continue optimization with repair model on all novel views
-  5. Repeat inpaint-optimize cycle until missing areas are filled
+Per the paper (Sec 4.3, Eq. 4) — refreshed every 200 iters (§8.3):
+  1. Render all M novel views
+  2. Select K non-overlapping novel views with missing regions (inpaint
+     until step < stage2_inpaint_cutoff)
+  3. Inpaint missing areas via personalized inpainting model
+  4. Project inpainted content into 3D (Poisson-fused mono-depth)
+  5. Repair all M views to produce pseudo-GTs
+  6. Optimize for stage2_inpaint_interval iters with loss below
 
-Loss_stage2 = sum_i L_rec(rendered_i, gt_i)
-            + sum_j λ_j L_rec(rendered_j, repaired_j)      [no visibility mask]
-            + sum_k (1-M_α_k) ⊙ M_b_k ⊙ Lp(rendered_k, inpainted_k)
+  L = sum_i L_rec(rendered_i, gt_i)                        [input views]
+    + sum_j λ_j L_rec(rendered_j, repaired_j)              [full image, no M_α]
+    + sum_k (1-M_α_k) ⊙ M_b_k ⊙ Lp(rendered_k, inpainted_k) [live M_α]
+
+The live M_α on term 3 is the anti-ratchet: as 3DGS fills in a missing
+region, the inpaint supervision naturally deactivates there and term 2
+(repair) smoothly takes over for final consistency.
 
 Outputs:
   - outputs/<scene>/stage2_checkpoint.pt   final 3DGS checkpoint
@@ -34,13 +40,14 @@ from gaussian_trainer import (
 )
 from step4_gaussian_init import generate_elliptical_cameras, unproject_depth
 from step6_stage1_optim import (
-    load_repair_pipeline, repair_image,
-    compute_camera_distance_weight, get_opacity_mask,
+    load_repair_pipeline, repair_image, get_opacity_mask,
 )
 from utils import (
     estimate_mono_depth, clear_mono_depth_cache,
-    prepare_for_pipeline, load_gt_images, load_mono_depths,
-    compute_scene_scale,
+    prepare_tensor_for_pipeline,
+    compute_scene_scale, load_scene_data,
+    compute_camera_weights,
+    archive_dir,
 )
 
 
@@ -73,7 +80,7 @@ def load_inpainting_pipeline(cfg: RI3DConfig):
 def inpaint_missing_regions(pipe, rendered_image: torch.Tensor,
                              alpha_mask: torch.Tensor, bg_mask: torch.Tensor,
                              cfg: RI3DConfig) -> torch.Tensor:
-    """Inpaint missing regions in a rendered image.
+    """Inpaint missing regions in a rendered image. Stays on GPU end-to-end.
 
     Args:
         rendered_image: (H, W, 3) rendered image
@@ -84,45 +91,48 @@ def inpaint_missing_regions(pipe, rendered_image: torch.Tensor,
         inpainted: (H, W, 3) image with missing regions filled
     """
     H, W = rendered_image.shape[:2]
+    device = rendered_image.device
     missing = ((1 - alpha_mask) * bg_mask)
 
     if missing.sum() < 100:
         return rendered_image.clone()
 
-    img_np = (rendered_image.clamp(0, 1).cpu().numpy() * 255).astype(np.uint8)
-    mask_np = (missing.cpu().numpy() * 255).astype(np.uint8)
-
-    img_pil = Image.fromarray(img_np)
-    img_resized, pipe_h, pipe_w = prepare_for_pipeline(img_pil)
-    mask_pil = Image.fromarray(mask_np, mode="L").resize((pipe_w, pipe_h), Image.NEAREST)
+    # Resize image + mask on GPU. Mask is nearest-neighbour to preserve binary
+    # structure; image bilinear matches diffusers' VaeImageProcessor behavior.
+    img_chw = rendered_image.clamp(0, 1).permute(2, 0, 1)
+    img_resized = prepare_tensor_for_pipeline(img_chw)
+    pipe_h, pipe_w = img_resized.shape[1], img_resized.shape[2]
+    img_b = img_resized.unsqueeze(0).to(cfg.dtype)
+    mask_b = F.interpolate(
+        missing.unsqueeze(0).unsqueeze(0).float(), size=(pipe_h, pipe_w), mode="nearest",
+    ).to(cfg.dtype)
 
     with torch.no_grad():
         result = pipe(
             prompt="",
-            image=img_resized,
-            mask_image=mask_pil,
+            image=img_b,
+            mask_image=mask_b,
             height=pipe_h,
             width=pipe_w,
             strength=cfg.inpainting_strength,
             num_inference_steps=cfg.inpainting_inference_steps,
             guidance_scale=cfg.inpainting_guidance_scale,
-        ).images[0]
+            output_type="pt",
+        ).images  # (1, 3, pipe_h, pipe_w) on GPU
 
-    result_np = np.array(result.resize((W, H), Image.LANCZOS)).astype(np.float32) / 255.0
-    inpainted = torch.from_numpy(result_np).to(rendered_image.device)
+    inpainted_chw = F.interpolate(result.float(), size=(H, W),
+                                   mode="bilinear", align_corners=False).squeeze(0)
+    inpainted = inpainted_chw.permute(1, 2, 0).to(device)
 
-    
-    
+    # Composite: keep rendered pixels outside the hole, use inpainted inside.
     missing_3ch = missing.unsqueeze(-1)
-    composite = rendered_image * (1 - missing_3ch) + inpainted * missing_3ch
-
-    return composite
+    return rendered_image * (1 - missing_3ch) + inpainted * missing_3ch
 
 
 def project_inpainted_to_3d(inpainted_image: torch.Tensor, missing_mask: torch.Tensor,
                               rendered_depth: torch.Tensor, c2w: torch.Tensor,
                               K: torch.Tensor, cfg: RI3DConfig,
-                              max_new_gaussians: int = 3000) -> dict | None:
+                              max_new_gaussians: int = 1000) -> dict | None:
     """Project inpainted pixels into 3D as new Gaussians.
 
     Per paper Sec 4.3 Stage 2: "We address this by combining the monocular
@@ -130,7 +140,10 @@ def project_inpainted_to_3d(inpainted_image: torch.Tensor, missing_mask: torch.T
     Uses Poisson fusion (same as step3) with rendered depth as reference
     and visibility mask as the confidence mask.
 
-    Subsamples to max_new_gaussians to prevent unbounded growth.
+    Subsamples to max_new_gaussians to prevent unbounded growth. With 14
+    inpaint cycles × 5 views, 1000/view caps total inpaint Gaussians at ~70k —
+    enough to cover missing regions without superimposing contradictory
+    hallucinations from successive cycles.
     """
     from step3_depth_fusion import align_mono_to_dust3r, solve_poisson_fusion_fast
 
@@ -200,12 +213,16 @@ def project_inpainted_to_3d(inpainted_image: torch.Tensor, missing_mask: torch.T
     quats[:, 0] = 1.0
     opacities = torch.full((n,), 0.5, device=device)
 
+    # SH DC coefficients (shape (N, 16, 3) to match existing Gaussians).
+    from gaussian_trainer import rgb_to_sh_coefs
+    sh_coefs = rgb_to_sh_coefs(colors)
+
     return {
         "means": pts,
         "scales": torch.log(scales.clamp(min=1e-8)),
         "quats": quats,
         "opacities": torch.logit(opacities.clamp(1e-4, 1 - 1e-4)),
-        "colors": colors,
+        "colors": sh_coefs,
     }
 
 
@@ -237,60 +254,56 @@ def select_inpaint_views(renders_cache: dict, n_views: int, k_inpaint: int,
 def run_stage2(cfg: RI3DConfig):
     out_dir = cfg.scene_output_dir()
     render_dir = out_dir / "stage2_renders"
+    archived = archive_dir(render_dir)
+    if archived is not None:
+        print(f"  Archived previous renders: {archived}")
     render_dir.mkdir(parents=True, exist_ok=True)
 
     device = cfg.device
 
-    
-    image_paths = cfg.load_image_paths()
-    poses = torch.load(out_dir / "dust3r_poses.pt", weights_only=True).float().to(device)
-    intrinsics = torch.load(out_dir / "dust3r_intrinsics.pt", weights_only=True).float().to(device)
-    n_images = len(image_paths)
+    scene = load_scene_data(cfg)
+    image_paths = scene["image_paths"]
+    poses = scene["poses"]
+    intrinsics = scene["intrinsics"]
+    n_images = scene["n_images"]
+    H, W = scene["H"], scene["W"]
+    gt_images = scene["gt_images"]
+    mono_depths = scene["mono_depths"]
 
-    
     stage1_ckpt = torch.load(out_dir / "stage1_checkpoint.pt", weights_only=True)
-    fused_depth_0 = torch.load(out_dir / "fused_depths" / "fused_depth_000.pt", weights_only=True)
-    H, W = fused_depth_0.shape
 
-    
-    gt_images = load_gt_images(image_paths, H, W, device)
-    mono_depths = load_mono_depths(out_dir, n_images, device)
-
-    
     model = GaussianModel(stage1_ckpt["gaussians"], device)
-    optimizers = model.setup_optimizers(cfg)
+    model.setup_optimizers(cfg)
 
     scene_scale = compute_scene_scale(poses)
     print(f"  Scene scale: {scene_scale:.4f}")
     strategy, strategy_state = model.setup_strategy(cfg, scene_scale=scene_scale)
 
-    
     ssim_fn = SSIMLoss().to(device)
     lpips_fn = LPIPSLoss(device)
 
-    
     from step4_gaussian_init import compute_scene_center
     scene_center = compute_scene_center(poses, stage1_ckpt["gaussians"]["means"].to(device))
     novel_c2w = generate_elliptical_cameras(poses, cfg.stage2_num_novel_views, scene_center).to(device)
     K_avg = intrinsics.mean(dim=0)
 
-    camera_weights = torch.zeros(cfg.stage2_num_novel_views, device=device)
-    for j in range(cfg.stage2_num_novel_views):
-        camera_weights[j] = compute_camera_distance_weight(novel_c2w[j], poses)
+    camera_weights = compute_camera_weights(novel_c2w, poses)
 
-    
-    input_w2c = torch.linalg.inv(poses)       
-    novel_w2c = torch.linalg.inv(novel_c2w)   
+    input_w2c = torch.linalg.inv(poses)
+    novel_w2c = torch.linalg.inv(novel_c2w)
 
     
     inpaint_pipe = None
     repair_pipe = None
 
-    
+
     pseudo_gt = [None] * cfg.stage2_num_novel_views
     inpainted_images = [None] * cfg.stage2_num_novel_views
+    # M_b cached per-refresh (from mono-depth of the current repaired image,
+    # same as stage 1). M_α is recomputed live per-step for the inpaint term
+    # (paper Eq. 4, term 3 uses current opacity); term 2 has no M_α in stage 2.
     cached_bg_masks = [None] * cfg.stage2_num_novel_views
-    inpaint_cycle = 0  
+    inpaint_cycle = 0
 
     plateau = PlateauDetector(cfg.plateau_window, cfg.plateau_threshold, cfg.plateau_min_iters)
     losses_history = []
@@ -312,41 +325,41 @@ def run_stage2(cfg: RI3DConfig):
         if step % cfg.stage2_inpaint_interval == 0:
             print(f"\n  Refresh cycle at step {step}...")
 
+            do_inpaint = step < cfg.stage2_inpaint_cutoff
+
             with torch.no_grad():
-                
+                # Render all novel views. Depth is only needed when inpainting
+                # this cycle (used for background-mask & 3D unprojection).
                 renders_cache = {}
                 for j in range(cfg.stage2_num_novel_views):
-                    r = model.render(novel_w2c[j], K_avg, H, W, return_depth=True)
+                    r = model.render(novel_w2c[j], K_avg, H, W, return_depth=do_inpaint)
                     alpha_mask = get_opacity_mask(r["alpha"])
-                    renders_cache[j] = {
+                    rc = {
                         "image": r["image"].detach(),
-                        "depth": r["depth"].detach(),
                         "alpha": r["alpha"].detach(),
                         "alpha_mask": alpha_mask,
                     }
+                    if do_inpaint:
+                        rc["depth"] = r["depth"].detach()
+                    renders_cache[j] = rc
 
-                
-                
-                
-                
+                # Inpainted-image cache resets per cycle: a view that was
+                # inpainted last cycle but isn't this cycle reverts to plain
+                # repair supervision.
                 for j in range(cfg.stage2_num_novel_views):
                     inpainted_images[j] = None
 
-                
-                
-                render_bg_masks = {}
-                for j in range(cfg.stage2_num_novel_views):
-                    rc = renders_cache[j]
-                    render_bg_masks[j] = compute_background_mask(
-                        rc["depth"].squeeze(-1).detach(), cfg.bg_mask_n_clusters
-                    ).to(device)
-
-                do_inpaint = step < cfg.stage2_inpaint_cutoff
                 if do_inpaint:
-                    
-                    
-                    for j in render_bg_masks:
+                    # Background mask from the rendered depth (used to find
+                    # holes against background in inpaint-candidate selection).
+                    render_bg_masks = {}
+                    for j in range(cfg.stage2_num_novel_views):
+                        render_bg_masks[j] = compute_background_mask(
+                            renders_cache[j]["depth"].squeeze(-1),
+                            cfg.bg_mask_n_clusters,
+                        ).to(device)
                         renders_cache[j]["bg_mask"] = render_bg_masks[j]
+
                     inpaint_views = select_inpaint_views(
                         renders_cache, cfg.stage2_num_novel_views,
                         cfg.stage2_num_inpaint_views, inpaint_cycle,
@@ -354,11 +367,14 @@ def run_stage2(cfg: RI3DConfig):
                     inpaint_cycle += 1
 
                     if inpaint_views:
-                        
                         if inpaint_pipe is None:
                             print("  Loading inpainting pipeline...")
                             inpaint_pipe = load_inpainting_pipeline(cfg)
 
+                        # Collect new Gaussians across all inpaint views, then
+                        # extend ONCE per cycle. Per-view extend re-creates all
+                        # 5 Adam optimizers each call (save+restore state).
+                        batched_new_gs = None
                         for j in inpaint_views:
                             rc = renders_cache[j]
                             inpainted = inpaint_missing_regions(
@@ -367,22 +383,27 @@ def run_stage2(cfg: RI3DConfig):
                             )
                             inpainted_images[j] = inpainted.clamp(0, 1).detach()
 
-                            
                             missing_mask = ((1 - rc["alpha_mask"]) * render_bg_masks[j]).detach()
                             new_gs = project_inpainted_to_3d(
                                 inpainted, missing_mask,
                                 rc["depth"], novel_c2w[j], K_avg, cfg,
                             )
                             if new_gs is not None:
-                                n_before = model.n_gaussians
-                                
-                                model.extend_with_gaussians(new_gs, cfg)
-                                optimizers = model._optimizers
-                                strategy_state = model._strategy_state
-                                print(f"    View {j}: +{model.n_gaussians - n_before} "
-                                      f"Gaussians (total: {model.n_gaussians})")
+                                if batched_new_gs is None:
+                                    batched_new_gs = new_gs
+                                else:
+                                    batched_new_gs = {
+                                        k: torch.cat([batched_new_gs[k], v], dim=0)
+                                        for k, v in new_gs.items()
+                                    }
+
+                        if batched_new_gs is not None:
+                            n_before = model.n_gaussians
+                            model.extend_with_gaussians(batched_new_gs, cfg)
+                            strategy_state = model._strategy_state
+                            print(f"    +{model.n_gaussians - n_before} Gaussians "
+                                  f"({len(inpaint_views)} views, total: {model.n_gaussians})")
                 else:
-                    
                     if inpaint_pipe is not None:
                         del inpaint_pipe
                         inpaint_pipe = None
@@ -390,30 +411,20 @@ def run_stage2(cfg: RI3DConfig):
                         torch.cuda.empty_cache()
                         print("  Freed inpainting + depth models (past cutoff)")
 
-                
-                
-                
                 if repair_pipe is None:
                     print("  Loading repair pipeline...")
                     repair_pipe = load_repair_pipeline(cfg)
 
-                
                 progress = step / max(cfg.stage2_max_iters - 1, 1)
                 cur_strength = s2_max + (s2_min - s2_max) * progress
 
                 for j in range(cfg.stage2_num_novel_views):
                     rc = renders_cache[j]
-                    if inpainted_images[j] is not None:
-                        repaired = repair_image(repair_pipe, inpainted_images[j], cfg,
-                                                view_index=j, strength_override=cur_strength)
-                    else:
-                        repaired = repair_image(repair_pipe, rc["image"], cfg,
-                                                view_index=j, strength_override=cur_strength)
+                    src = inpainted_images[j] if inpainted_images[j] is not None else rc["image"]
+                    repaired = repair_image(repair_pipe, src, cfg,
+                                            strength_override=cur_strength)
                     pseudo_gt[j] = repaired.clamp(0, 1).detach()
 
-                    
-                    
-                    
                     mono_d = estimate_mono_depth(repaired, cfg)
                     cached_bg_masks[j] = compute_background_mask(
                         mono_d, cfg.bg_mask_n_clusters
@@ -458,46 +469,49 @@ def run_stage2(cfg: RI3DConfig):
         d_corr = depth_correlation_loss(result_ref["depth"], mono_depths[ref_idx])
         ref_loss = ref_loss + cfg.loss_depth_corr_weight * d_corr
 
-        
         ref_loss.backward()
         model.step_post_backward(step, result_ref["meta"])
-        loss_val = ref_loss.item()
+        # GPU-side accumulator; sync once at end of step (was N+1 per step).
+        step_loss_gpu = ref_loss.detach()
 
         
         
         
+        # Novel-view terms (Eq. 4): all M views with per-paper weights λ_j.
+        # Term 2 in stage 2 has NO M_α mask (paper: "we enforce the loss in
+        # the second term across the entire image by removing the visibility
+        # mask"). Term 3 uses LIVE M_α from current render.
         if pseudo_gt[0] is not None:
-            for nov_idx in range(cfg.stage2_num_novel_views):
+            n_nov = cfg.stage2_num_novel_views
+            for nov_idx in range(n_nov):
                 w2c_nov = novel_w2c[nov_idx]
 
                 result_nov = model.render_for_loss(w2c_nov, K_avg, H, W, render_mode="RGB")
                 lambda_j = camera_weights[nov_idx]
 
-                
-                
-                view_loss = (lambda_j / n_images) * reconstruction_loss(
+                view_loss = lambda_j * reconstruction_loss(
                     result_nov["image"], pseudo_gt[nov_idx],
                     ssim_fn, lpips_fn_or_none, cfg,
                 )
 
-                
-                
-                
-                
                 if inpainted_images[nov_idx] is not None and cached_bg_masks[nov_idx] is not None:
-                    alpha_mask_now = get_opacity_mask(result_nov["alpha"])
-                    mask_ip = (1 - alpha_mask_now) * cached_bg_masks[nov_idx]
+                    # Live M_α — as 3DGS fills in, the inpaint loss naturally
+                    # deactivates and term 2 (repair) takes over. This is the
+                    # paper's anti-ratchet in stage 2: supervision transitions
+                    # from "pull content into this hole" to "keep rendered
+                    # content consistent with the repaired image".
+                    alpha_mask_live = get_opacity_mask(result_nov["alpha"]).detach()
+                    mask_ip = (1 - alpha_mask_live) * cached_bg_masks[nov_idx]
                     if mask_ip.sum() > 100:
-                        mask_ip_3ch = mask_ip.unsqueeze(-1)  
+                        mask_ip_3ch = mask_ip.unsqueeze(-1)
                         n_ip_pixels = mask_ip.sum().clamp(min=1)
-                        
+
                         ip_l1 = ((result_nov["image"] - inpainted_images[nov_idx]).abs() * mask_ip_3ch).sum() / (n_ip_pixels * 3)
                         ip_loss = cfg.loss_l1_weight * ip_l1
-                        
-                        
+
                         if lpips_fn_or_none is not None:
                             lpips_map = lpips_fn(result_nov["image"], inpainted_images[nov_idx],
-                                                 return_map=True)  
+                                                 return_map=True)
                             if lpips_map.shape != mask_ip.shape:
                                 lpips_map = F.interpolate(
                                     lpips_map.unsqueeze(0).unsqueeze(0),
@@ -508,10 +522,10 @@ def run_stage2(cfg: RI3DConfig):
                         view_loss = view_loss + ip_loss
 
                 view_loss.backward()
-                loss_val += view_loss.item()
+                step_loss_gpu = step_loss_gpu + view_loss.detach()
 
-        
         model.optimizer_step()
+        loss_val = step_loss_gpu.item()
         losses_history.append(loss_val)
 
         if (step + 1) % 200 == 0:
@@ -536,7 +550,6 @@ def run_stage2(cfg: RI3DConfig):
     ckpt_path = ckpt_dir / "final_checkpoint.pt"
     torch.save(checkpoint, ckpt_path)
     print(f"Saved final checkpoint to {ckpt_path}")
-    torch.save(checkpoint, out_dir / "stage2_checkpoint.pt")
 
     
     fig, ax = plt.subplots(figsize=(10, 4))
@@ -559,9 +572,7 @@ def run_stage2(cfg: RI3DConfig):
         for j in range(cfg.stage2_num_novel_views):
             r = model.render(novel_w2c[j], K_avg, H, W)
             img = r["image"].clamp(0, 1).cpu().numpy()
-            alpha = r["alpha"].squeeze(-1).cpu().numpy()
             plt.imsave(render_dir / f"final_novel_{j:03d}.png", img)
-            plt.imsave(render_dir / f"final_novel_{j:03d}_alpha.png", alpha, cmap="gray")
 
     
     clear_mono_depth_cache()
