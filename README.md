@@ -2,7 +2,7 @@
 
 Implementation of [RI3D](https://people.engr.tamu.edu/nimak/Papers/RI3D/index.html) - state of the art few-shot gaussian splatting.
 
-![novel views rendered from a 3-image bonsai capture](assets/bonsai_novel_views.gif)
+![novel views rendered from a 3-image bonsai capture](assets/bonsai_pipeline.gif)
 
 Makes a gaussian splat from very few images (down to 3). Existing solutions (COLMAP + postshot) look terrible with few cameras - holes, floaters, and they're picky about camera placement. COLMAP needs ~12 cameras minimum for a full body scan and still produces results that need manual cleanup.
 
