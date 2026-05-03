@@ -22,6 +22,19 @@ wget http://storage.googleapis.com/gresearch/refraw360/360_v2.zip -O 360_v2.zip
 
 Downloads & extracts only the images from each scene in `360_v2` into `dataset/`. Requires `p7zip` (`7z` command).
 
+## Install
+Install Python dependencies:
+
+```bash
+pip install -r requirements.txt
+```
+
+Then install [DUSt3R](https://github.com/naver/dust3r) by following its README. Once it's set up, move its source folders into this repo so the following paths exist:
+
+- `src/dust3r_visloc`
+- `./dust3r`
+- `./croco`
+
 ## Usage
 Make a new folder with your scene name in dataset. Then place your three images there. Then run prep and optimize step.
 
