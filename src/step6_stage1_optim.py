@@ -413,9 +413,7 @@ def run_stage1(cfg: RI3DConfig):
         for j in range(cfg.stage1_num_novel_views):
             r = model.render(novel_w2c[j], K_avg, H, W)
             img = r["image"].clamp(0, 1).cpu().numpy()
-            alpha = r["alpha"].squeeze(-1).cpu().numpy()
             plt.imsave(render_dir / f"final_novel_{j:03d}.png", img)
-            plt.imsave(render_dir / f"final_novel_{j:03d}_alpha.png", alpha, cmap="gray")
 
     
     del repair_pipe, model
