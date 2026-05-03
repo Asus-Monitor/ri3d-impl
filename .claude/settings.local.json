@@ -60,7 +60,10 @@
       "WebFetch(domain:forums.tomshardware.com)",
       "Bash(magick -version)",
       "Bash(/home/vy/ri3d-impl/compare_renders.sh)",
-      "Bash(magick identify *)"
+      "Bash(magick identify *)",
+      "Bash(./bin/python *)",
+      "Bash(/usr/bin/python -c \"import torch; print\\(torch.__version__\\)\")",
+      "Bash(/usr/bin/python *)"
     ]
   }
 }

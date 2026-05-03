@@ -4,25 +4,13 @@ Implementation of [RI3D](https://people.engr.tamu.edu/nimak/Papers/RI3D/index.ht
 
 Makes a gaussian splat from very few images (down to 3). Existing solutions (COLMAP + postshot) look terrible with few cameras - holes, floaters, and they're picky about camera placement. COLMAP needs ~12 cameras minimum for a full body scan and still produces results that need manual cleanup.
 
-RI3D cleans up the floaters and inpaints holes with stable diffusion automatically. 
+RI3D cleans up the floaters and inpaints holes with fine tuned stable diffusion models automatically. 
 
-## Training
+---
 
-Since we are just fine tuning models, you can train it yourself on a consumer level gpu. Works on my RTX 2060 Super. Cuda GPU required.
+Since we are just fine tuning models, you can train it yourself on a consumer level gpu. Works on my RTX 2060 Super with 8GB VRAM. Only tested on Cuda GPUs, may work on others too tho.
 
-**Preprocessing** (Steps 1-4):
-
-```bash
-python src/run_pipeline.py --prep
-```
-
-**Training all models** (Steps 5+7):
-
-```bash
-python src/run_pipeline.py --train_models
-```
-
-### Dataset
+## Dataset
 I used the [mip-nerf 360 dataset](https://jonbarron.info/mipnerf360/) for training. 
 
 ```bash
@@ -36,6 +24,11 @@ Downloads & extracts only the images from each scene in `360_v2` into `dataset/`
 Make a new folder with your scene name in dataset. Then place your three images there. Then run prep and optimize step.
 
 ```bash
-python src/run_pipeline.py --prep
+python src/run_pipeline.py --prep --scene dataset/your-scene 
+python src/run_pipeline.py --train --scene dataset/your-scene
 python src/run_pipeline.py --optimize --scene dataset/your-scene
 ```
+
+Note: you can omit --scene and it will run steps across all scenes it finds (in a memory efficient way)
+
+This takes quite a while. with 3 input views and RTX 2060S, 30-40min per scene. This can surely be improved a lot and im working on that while also getting the quality up at the same time. So its eventually usable for gsplat video :D
