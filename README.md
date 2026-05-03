@@ -15,7 +15,7 @@ I used the [mip-nerf 360 dataset](https://jonbarron.info/mipnerf360/) for traini
 
 ```bash
 wget http://storage.googleapis.com/gresearch/refraw360/360_v2.zip -O 360_v2.zip
-./extract_dataset.sh
+./utils/extract_dataset.sh
 ```
 
 Downloads & extracts only the images from each scene in `360_v2` into `dataset/`. Requires `p7zip` (`7z` command).
