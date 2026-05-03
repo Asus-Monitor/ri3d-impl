@@ -27,7 +27,6 @@ import matplotlib.pyplot as plt
 from config import RI3DConfig
 from gaussian_trainer import GaussianModel
 
-random.seed(42)
 
 def generate_leave_one_out_data(cfg: RI3DConfig):
     """Generate corrupted/clean image pairs for a single scene using leave-one-out."""
@@ -77,11 +76,6 @@ def generate_leave_one_out_data(cfg: RI3DConfig):
         ).squeeze(0).permute(1, 2, 0).to(device)
         gt_gpu_loo.append(g_loo)
 
-    torch.backends.cudnn.benchmark = True
-
-    
-    
-    
     # Three-phase snapshot schedule covering the full "progressively refined"
     # range the paper §4.2 describes:
     #
@@ -186,7 +180,7 @@ def generate_leave_one_out_data(cfg: RI3DConfig):
             for k, v in gaussians_init.items()
         }
         model = GaussianModel(loo_gaussians, device)
-        optimizers = model.setup_optimizers(cfg)
+        model.setup_optimizers(cfg)
         # Extend densification past the re-add boundary so new Gaussians can
         # form in the left-out view's novel regions during early post-re-add
         # iters. Without this, densify is off by step 6000 and those regions
@@ -413,7 +407,8 @@ def train_repair_model(cfg: RI3DConfig, shared_components=None):
     Args:
         cfg: scene config
         shared_components: optional dict with pre-loaded frozen SD components
-            (vae, unet, text_embeds, noise_scheduler) to avoid reloading per scene
+            (vae, unet, text_embeds, noise_scheduler) — text_embeds must already
+            be encoded with cfg.repair_positive_prompt by the caller.
     """
     from diffusers import (
         ControlNetModel,
@@ -423,128 +418,98 @@ def train_repair_model(cfg: RI3DConfig, shared_components=None):
     )
     from transformers import CLIPTextModel, CLIPTokenizer
 
+    random.seed(42)
+
     model_dir = cfg.scene_output_dir() / "repair_model"
     model_dir.mkdir(parents=True, exist_ok=True)
 
     device = cfg.device
     dtype = cfg.dtype
 
-    
     pairs_path = cfg.scene_output_dir() / "repair_training_data" / "training_pairs.pt"
     all_pairs = torch.load(pairs_path, weights_only=False)
     if len(all_pairs) == 0:
         raise RuntimeError(f"No training pairs for {cfg.scene_name}. Run data generation first.")
     print(f"Training pairs for {cfg.scene_name}: {len(all_pairs)}")
 
-    
-    
-    
-    
     _owns_components = shared_components is None
     if _owns_components:
         print("Loading SD 1.5 + ControlNet tile...")
         tokenizer = CLIPTokenizer.from_pretrained(cfg.sd_model, subfolder="tokenizer")
-        text_encoder = CLIPTextModel.from_pretrained(cfg.sd_model, subfolder="text_encoder",
-                                                      torch_dtype=dtype).to(device)
-        vae = AutoencoderKL.from_pretrained(cfg.sd_model, subfolder="vae",
-                                             torch_dtype=dtype).to(device)
-        unet = UNet2DConditionModel.from_pretrained(cfg.sd_model, subfolder="unet",
-                                                     torch_dtype=dtype).to(device)
+        text_encoder = CLIPTextModel.from_pretrained(
+            cfg.sd_model, subfolder="text_encoder", torch_dtype=dtype).to(device)
+        vae = AutoencoderKL.from_pretrained(
+            cfg.sd_model, subfolder="vae", torch_dtype=dtype).to(device)
+        unet = UNet2DConditionModel.from_pretrained(
+            cfg.sd_model, subfolder="unet", torch_dtype=dtype).to(device)
         noise_scheduler = DDPMScheduler.from_pretrained(cfg.sd_model, subfolder="scheduler")
         text_encoder.requires_grad_(False)
         vae.requires_grad_(False)
         unet.requires_grad_(False)
+        with torch.no_grad():
+            tokens = tokenizer(cfg.repair_positive_prompt, padding="max_length",
+                               max_length=77, truncation=True,
+                               return_tensors="pt").input_ids.to(device)
+            text_embeds = text_encoder(tokens)[0]
+        del text_encoder, tokenizer
+        torch.cuda.empty_cache()
     else:
-        tokenizer = None
-        text_encoder = None
         vae = shared_components["vae"]
         unet = shared_components["unet"]
         noise_scheduler = shared_components["noise_scheduler"]
+        text_embeds = shared_components["text_embeds"]
 
-    
-    if tokenizer is None or text_encoder is None:
-        tokenizer = CLIPTokenizer.from_pretrained(cfg.sd_model, subfolder="tokenizer")
-        text_encoder = CLIPTextModel.from_pretrained(cfg.sd_model, subfolder="text_encoder",
-                                                      torch_dtype=dtype).to(device)
-        text_encoder.requires_grad_(False)
-        _owns_text_encoder = True
-    else:
-        _owns_text_encoder = False
+    latent_crop = 64
+    pair_corrupted_gpu = []
+    pair_clean_lat_gpu = []
 
-    with torch.no_grad():
-        tokens = tokenizer(cfg.repair_positive_prompt, padding="max_length", max_length=77,
-                           truncation=True, return_tensors="pt").input_ids.to(device)
-        text_embeds = text_encoder(tokens)[0]
+    def _resize_pair(corrupted, clean):
+        """Resize a (H, W, 3) pair to multiples of 8 with short side 512."""
+        H, W = corrupted.shape[:2]
+        if H < W:
+            new_h, new_w = 512, int(W * 512 / H)
+        else:
+            new_w, new_h = 512, int(H * 512 / W)
+        new_h = (new_h // 8) * 8
+        new_w = (new_w // 8) * 8
+        c_r = F.interpolate(
+            corrupted.permute(2, 0, 1).unsqueeze(0), size=(new_h, new_w),
+            mode="bilinear", align_corners=False,
+        ).squeeze(0).to(device, dtype)
+        cl_r = F.interpolate(
+            clean.permute(2, 0, 1).unsqueeze(0), size=(new_h, new_w),
+            mode="bilinear", align_corners=False,
+        ).squeeze(0).to(device, dtype)
+        return c_r, cl_r
 
-    
-    if _owns_text_encoder and not _owns_components:
-        del text_encoder
-    if _owns_components:
-        del text_encoder, tokenizer
-    torch.cuda.empty_cache()
-
-    
-    
-    
-    torch.backends.cudnn.benchmark = True
-    latent_crop = 64  
-    pair_corrupted_gpu = []   
-    pair_clean_lat_gpu = []   
+    # Hflip augmentation: doubles effective dataset size (~22 MB latents).
+    # Re-encode the flipped clean image (rather than flipping the latent) —
+    # VAE convolutions are not exactly flip-equivariant. Corrupted condition
+    # is image-space so flipping it directly is exact. Built in the same loop
+    # to avoid holding a per-pair cache of resized clean images on GPU.
+    do_hflip = cfg.repair_hflip_augment
+    hflip_corrupted, hflip_clean_lat = [], []
 
     with torch.no_grad():
         for corrupted, clean in all_pairs:
-            H, W = corrupted.shape[:2]
-            if H < W:
-                new_h, new_w = 512, int(W * 512 / H)
-            else:
-                new_w, new_h = 512, int(H * 512 / W)
-            new_h = (new_h // 8) * 8
-            new_w = (new_w // 8) * 8
-
-            corrupted_r = F.interpolate(
-                corrupted.permute(2, 0, 1).unsqueeze(0), size=(new_h, new_w),
-                mode="bilinear", align_corners=False,
-            ).squeeze(0).to(device, dtype)
-            clean_r = F.interpolate(
-                clean.permute(2, 0, 1).unsqueeze(0), size=(new_h, new_w),
-                mode="bilinear", align_corners=False,
-            ).squeeze(0).to(device, dtype)
-
-            clean_lat = vae.encode(
-                clean_r.unsqueeze(0) * 2 - 1
+            c_r, cl_r = _resize_pair(corrupted, clean)
+            cl_lat = vae.encode(
+                cl_r.unsqueeze(0) * 2 - 1
             ).latent_dist.sample() * vae.config.scaling_factor
-
-            pair_corrupted_gpu.append(corrupted_r)
-            pair_clean_lat_gpu.append(clean_lat.squeeze(0))
-
-        # Augment: pre-encode horizontal flips. Doubles effective dataset size
-        # at low cost (~22 MB extra latents) — important for ~40-pair training.
-        # Re-encode the flipped clean image rather than flipping its latent:
-        # VAE convolutions are not exactly flip-equivariant, so a flipped
-        # latent doesn't match what the model would see at inference for a
-        # mirrored clean image. The corrupted condition is image-space so
-        # flipping it directly is exact.
-        if cfg.repair_hflip_augment:
-            n_orig = len(pair_corrupted_gpu)
-            for i, (corrupted, clean) in enumerate(all_pairs):
-                # Recompute clean image at the same resolution used above.
-                H_, W_ = corrupted.shape[:2]
-                if H_ < W_:
-                    new_h, new_w = 512, int(W_ * 512 / H_)
-                else:
-                    new_w, new_h = 512, int(H_ * 512 / W_)
-                new_h = (new_h // 8) * 8
-                new_w = (new_w // 8) * 8
-                clean_r = F.interpolate(
-                    clean.permute(2, 0, 1).unsqueeze(0), size=(new_h, new_w),
-                    mode="bilinear", align_corners=False,
-                ).squeeze(0).to(device, dtype)
-                clean_flip_img = clean_r.flip(-1)
-                clean_lat_flip = vae.encode(
-                    clean_flip_img.unsqueeze(0) * 2 - 1
+            pair_corrupted_gpu.append(c_r)
+            pair_clean_lat_gpu.append(cl_lat.squeeze(0))
+            if do_hflip:
+                cl_lat_flip = vae.encode(
+                    cl_r.flip(-1).unsqueeze(0) * 2 - 1
                 ).latent_dist.sample() * vae.config.scaling_factor
-                pair_corrupted_gpu.append(pair_corrupted_gpu[i].flip(-1))
-                pair_clean_lat_gpu.append(clean_lat_flip.squeeze(0))
+                hflip_corrupted.append(c_r.flip(-1))
+                hflip_clean_lat.append(cl_lat_flip.squeeze(0))
+            # cl_r drops out of scope here → freed each iteration.
+
+    if do_hflip:
+        pair_corrupted_gpu.extend(hflip_corrupted)
+        pair_clean_lat_gpu.extend(hflip_clean_lat)
+        del hflip_corrupted, hflip_clean_lat
 
     n_pairs = len(pair_corrupted_gpu)
     print(f"Pre-encoded {n_pairs} pairs on GPU"
@@ -571,7 +536,7 @@ def train_repair_model(cfg: RI3DConfig, shared_components=None):
         controlnet.enable_xformers_memory_efficient_attention()
         unet.enable_xformers_memory_efficient_attention()
         print("xformers memory-efficient attention: enabled")
-    except (ImportError, ModuleNotFoundError, AttributeError, Exception) as e:
+    except Exception as e:
         print(f"xformers not available ({type(e).__name__}); using default attention")
     # Channels-last NHWC layout: ~8% faster on Turing+ conv kernels, no
     # change to training math (just memory layout). Apply to both the trained
@@ -729,12 +694,6 @@ def train_repair_model(cfg: RI3DConfig, shared_components=None):
     torch.cuda.empty_cache()
 
 
-def _prepare_for_pipeline(image: Image.Image, target_short_side: int = 512) -> tuple[Image.Image, int, int]:
-    """Deprecated: use utils.prepare_for_pipeline instead. Kept for import compat."""
-    from utils import prepare_for_pipeline
-    return prepare_for_pipeline(image, target_short_side)
-
-
 def test_repair_model(cfg: RI3DConfig):
     """Test the trained repair model using the same pipeline as Stage 1.
 
@@ -801,7 +760,7 @@ def test_repair_model(cfg: RI3DConfig):
         lp_corrupted = lpips_fn(corrupted_dev, clean_dev).item()
 
         strength = pick_strength(lp_corrupted)
-        repaired_dev = repair_image(pipe, corrupted_dev, cfg, view_index=col,
+        repaired_dev = repair_image(pipe, corrupted_dev, cfg,
                                      strength_override=strength,
                                      eta=cfg.repair_eta)
         lp_repaired = lpips_fn(repaired_dev, clean_dev).item()

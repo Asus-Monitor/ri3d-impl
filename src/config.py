@@ -98,7 +98,10 @@ class RI3DConfig:
     # the trail artifacts Stage 1 hits at novel views, except we have GT at j.
     # Uses ONLY the 3 source views, no extra dataset images required.
     repair_l2o_max_iters: int = 4000
-    repair_l2o_snapshot_iters: tuple = (100, 250, 500, 1000, 1500, 2000, 3000, 4000)
+    # Snapshots taken DURING the loop (step < max_iters), so the final entry
+    # must be < repair_l2o_max_iters. Keep snapshots well-spaced across the
+    # trail-formation window.
+    repair_l2o_snapshot_iters: tuple = (100, 250, 500, 1000, 1500, 2000, 3000, 3900)
 
     # Inpainting model (RealFill-style full UNet fine-tune, per paper Sec 4.2, 8.2)
     inpainting_train_iters: int = 2000 # paper Sec 8.2: "fine-tune the model for 2000 iterations"

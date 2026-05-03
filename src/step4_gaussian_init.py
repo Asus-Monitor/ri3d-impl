@@ -14,13 +14,13 @@ from pathlib import Path
 import math
 import numpy as np
 import torch
-import torch.nn as nn
 from PIL import Image
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
 from config import RI3DConfig
+from gaussian_trainer import rgb_to_sh_coefs
 
 
 def unproject_depth(depth: torch.Tensor, K: torch.Tensor, c2w: torch.Tensor) -> torch.Tensor:
@@ -333,21 +333,10 @@ def init_gaussians(cfg: RI3DConfig):
     # spherical harmonics (SH) coefficients". Without SH, a Gaussian has one
     # fixed RGB regardless of viewing direction — multiple Gaussians from
     # different input views overlap at novel angles and blend incoherently,
-    # producing "colored splat blobs" that are OOD for the repair model (real
-    # 3DGS never renders like that). With SH degree 3, each Gaussian has 16
-    # coefficients per channel; DC (index 0) encodes the base color and higher
-    # orders encode view-dependent residuals learned during optimization.
-    #
-    # Gsplat renders: rendered_color = C0 * DC + 0.5 + higher_terms (see
-    # gsplat.exporter.sh2rgb). Init DC so view-independent render == RGB:
-    #   DC = (RGB - 0.5) / C0. We derive C0 from sh2rgb to stay in sync with
-    # gsplat's convention.
-    from gsplat.exporter import sh2rgb
-    SH_C0 = float(sh2rgb(torch.tensor(1.0)) - sh2rgb(torch.tensor(0.0)))
-    SH_DEGREE = 3
-    K_coefs = (SH_DEGREE + 1) ** 2  # = 16 for degree 3
-    sh_coefs = torch.zeros(n_total, K_coefs, 3)
-    sh_coefs[:, 0, :] = (colors - 0.5) / SH_C0
+    # producing "colored splat blobs" that are OOD for the repair model. With
+    # SH degree 3 each Gaussian has 16 coefficients per channel; DC (index 0)
+    # is the base color, higher orders encode view-dependent residuals.
+    sh_coefs = rgb_to_sh_coefs(colors)  # (N, 16, 3), zeros except DC
 
     # Store in log/logit space for optimization
     gaussians = {

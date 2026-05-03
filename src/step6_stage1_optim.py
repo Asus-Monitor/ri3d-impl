@@ -39,7 +39,13 @@ from gaussian_trainer import (
     GaussianModel, SSIMLoss, LPIPSLoss, depth_correlation_loss,
     reconstruction_loss, PlateauDetector, compute_background_mask,
 )
-from step4_gaussian_init import generate_elliptical_cameras
+from step4_gaussian_init import generate_elliptical_cameras, compute_scene_center
+from utils import (
+    prepare_tensor_for_pipeline,
+    load_scene_data, compute_scene_scale,
+    compute_camera_weights, estimate_mono_depth,
+    archive_dir,
+)
 
 
 def load_repair_pipeline(cfg: RI3DConfig):
@@ -76,85 +82,73 @@ def load_repair_pipeline(cfg: RI3DConfig):
     try:
         import xformers  # noqa: F401
         pipe.enable_xformers_memory_efficient_attention()
-    except (ImportError, ModuleNotFoundError, AttributeError, Exception):
+    except Exception:
         pass
 
     return pipe
 
 
 def repair_image(pipe, image_tensor: torch.Tensor, cfg: RI3DConfig,
-                 view_index: int = 0,
                  strength_override: float | None = None,
                  eta: float | None = None) -> torch.Tensor:
     """Run repair model on a rendered image.
 
+    Uses a constant DDIM seed across all views and refreshes: with eta=1.0,
+    same noise sequence + view-dependent inputs → output differs across views
+    only via input differences, not independently-sampled posterior modes.
+    Per-view seed offsets caused inter-view inconsistency once the
+    blob-augmented repair model started doing real corrections.
+
+    Stays on GPU: input/output tensors avoid the
+    GPU→CPU→numpy→PIL→numpy→GPU round-trip the prior version had.
+
     Args:
         image_tensor: (H, W, 3) float tensor in [0, 1]
-        view_index: kept for caller compatibility but no longer affects the
-            DDIM seed. We use a constant seed across all views and refreshes:
-            with eta=1.0, same noise sequence + view-dependent inputs → the
-            model's output differs across views only via input differences,
-            not via independently-sampled posterior modes. Per-view seed
-            offsets caused inter-view inconsistency once the blob-augmented
-            repair model started doing real corrections (its output then
-            depended on the noise draw, not just the input). Constant seed
-            still gives temporal stability per view: across refreshes, the
-            input evolves with 3DGS, output evolves with input — noise itself
-            doesn't drift the output.
-        strength_override: if set, overrides cfg.repair_strength. Used by
-            Stage 1 for adaptive scheduling (high early → low late).
+        strength_override: if set, overrides cfg.repair_strength. Stage 1 uses
+            this for adaptive scheduling (high early → low late).
 
     Returns:
         repaired: (H, W, 3) float tensor in [0, 1]
     """
-    from utils import prepare_for_pipeline as _prepare_for_pipeline
-
     H, W = image_tensor.shape[:2]
+    device = image_tensor.device
 
-    img_np = (image_tensor.clamp(0, 1).cpu().numpy() * 255).astype(np.uint8)
-    img_pil = Image.fromarray(img_np)
-    img_resized, pipe_h, pipe_w = _prepare_for_pipeline(img_pil)
+    # (H, W, 3) → (1, 3, pipe_h, pipe_w), all on GPU.
+    img_chw = image_tensor.clamp(0, 1).permute(2, 0, 1)
+    img_resized = prepare_tensor_for_pipeline(img_chw)
+    img_b = img_resized.unsqueeze(0).to(cfg.dtype)
 
-    # Constant seed across views and refreshes (see view_index docstring).
-    del view_index  # acknowledged, not used for seeding
     generator = torch.Generator(device=cfg.device).manual_seed(42)
-
     strength = strength_override if strength_override is not None else cfg.repair_strength
     eta_val = eta if eta is not None else cfg.repair_eta
 
-    # CFG=1.0 (GaussianObject convention) — negative prompt would be ignored,
-    # so we don't pass it; saves a text-encoder forward.
+    # CFG=1.0 (GaussianObject convention) — negative prompt would be ignored.
+    # output_type="pt" → (1, 3, pipe_h, pipe_w) GPU tensor; no PIL round-trip.
     with torch.no_grad():
         result = pipe(
             prompt=cfg.repair_positive_prompt,
-            image=img_resized,
-            control_image=img_resized,
+            image=img_b,
+            control_image=img_b,
             strength=strength,
             num_inference_steps=cfg.repair_inference_steps,
             guidance_scale=cfg.repair_guidance_scale,
             controlnet_conditioning_scale=cfg.repair_controlnet_scale,
             eta=eta_val,
             generator=generator,
-        ).images[0]
+            output_type="pt",
+        ).images  # (1, 3, pipe_h, pipe_w)
 
-    result_np = np.array(result.resize((W, H), Image.LANCZOS)).astype(np.float32) / 255.0
-    return torch.from_numpy(result_np).to(image_tensor.device)
+    # Upsample back to render resolution on GPU. Bilinear matches LANCZOS on
+    # diffusion-output smoothness — perceptually equivalent for repair output.
+    out_chw = F.interpolate(result.float(), size=(H, W),
+                             mode="bilinear", align_corners=False).squeeze(0)
+    return out_chw.permute(1, 2, 0).to(device)
 
 
 def compute_camera_distance_weight(novel_c2w: torch.Tensor,
                                      input_c2ws: torch.Tensor) -> torch.Tensor:
-    """Compute λ_j: weight novel cameras by proximity to input cameras.
-
-    Cameras closer to input cameras get higher weight.
-    """
-    novel_pos = novel_c2w[:3, 3]
-    input_pos = input_c2ws[:, :3, 3]  
-    dists = (input_pos - novel_pos.unsqueeze(0)).norm(dim=-1)  
-    min_dist = dists.min()
-
-    
-    weight = torch.exp(-min_dist / (dists.mean() + 1e-8))
-    return weight.clamp(0.1, 1.0)
+    """Single-novel-cam compatibility wrapper around compute_camera_weights."""
+    return compute_camera_weights(novel_c2w.unsqueeze(0), input_c2ws)[0]
 
 
 def get_opacity_mask(alpha: torch.Tensor, threshold: float = 0.5) -> torch.Tensor:
@@ -171,11 +165,13 @@ def get_background_mask(depth: torch.Tensor, cfg: RI3DConfig | None = None) -> t
 def run_stage1(cfg: RI3DConfig):
     out_dir = cfg.scene_output_dir()
     render_dir = out_dir / "stage1_renders"
+    archived = archive_dir(render_dir)
+    if archived is not None:
+        print(f"  Archived previous renders: {archived}")
     render_dir.mkdir(parents=True, exist_ok=True)
 
     device = cfg.device
 
-    from utils import load_scene_data, compute_scene_scale
     scene = load_scene_data(cfg)
     image_paths = scene["image_paths"]
     poses = scene["poses"]
@@ -188,40 +184,30 @@ def run_stage1(cfg: RI3DConfig):
     gaussians_init = torch.load(out_dir / "init_gaussians.pt", weights_only=True)
 
     model = GaussianModel(gaussians_init, device)
-    optimizers = model.setup_optimizers(cfg)
+    model.setup_optimizers(cfg)
 
     scene_scale = compute_scene_scale(poses)
     print(f"  Scene scale: {scene_scale:.4f}")
     strategy, strategy_state = model.setup_strategy(cfg, scene_scale=scene_scale)
 
-    
     ssim_fn = SSIMLoss().to(device)
     lpips_fn = LPIPSLoss(device)
 
-    
-    from step4_gaussian_init import compute_scene_center
     scene_center = compute_scene_center(poses, gaussians_init["means"].to(device))
-    
-    
     novel_c2w = generate_elliptical_cameras(
         poses, cfg.stage1_num_novel_views, scene_center,
         restrict_to_inputs=True, margin_deg=20.0,
     ).to(device)
     K_avg = intrinsics.mean(dim=0)
 
-    
-    input_w2c = torch.linalg.inv(poses)       
-    novel_w2c = torch.linalg.inv(novel_c2w)   
+    input_w2c = torch.linalg.inv(poses)
+    novel_w2c = torch.linalg.inv(novel_c2w)
 
-    
     print("Loading repair model for Stage 1...")
     repair_pipe = load_repair_pipeline(cfg)
 
-    
     pseudo_gt = [None] * cfg.stage1_num_novel_views
-    camera_weights = torch.zeros(cfg.stage1_num_novel_views, device=device)
-    for j in range(cfg.stage1_num_novel_views):
-        camera_weights[j] = compute_camera_distance_weight(novel_c2w[j], poses)
+    camera_weights = compute_camera_weights(novel_c2w, poses)
 
     
     plateau = PlateauDetector(cfg.plateau_window, cfg.plateau_threshold, cfg.plateau_min_iters)
@@ -279,8 +265,10 @@ def run_stage1(cfg: RI3DConfig):
             coverage_sum = 0.0
             with torch.no_grad():
                 for j in range(n_nov):
-                    r = model.render(novel_w2c[j], K_avg, H, W, return_depth=True)
-                    repaired = repair_image(repair_pipe, r["image"], cfg, view_index=j,
+                    # Refresh only needs image + alpha; depth comes from
+                    # mono-depth of the repaired image (paper §4.3).
+                    r = model.render(novel_w2c[j], K_avg, H, W, return_depth=False)
+                    repaired = repair_image(repair_pipe, r["image"], cfg,
                                             strength_override=cur_strength)
                     repaired = repaired.clamp(0, 1)
                     if pseudo_gt[j] is None:
@@ -289,7 +277,6 @@ def run_stage1(cfg: RI3DConfig):
                         pseudo_gt[j] = ((1 - ema_alpha) * pseudo_gt[j]
                                         + ema_alpha * repaired).detach()
 
-                    from utils import estimate_mono_depth
                     mono_d = estimate_mono_depth(repaired, cfg)
                     cached_bg_masks[j] = get_background_mask(mono_d, cfg).to(device)
 
@@ -324,19 +311,19 @@ def run_stage1(cfg: RI3DConfig):
                                              strategy, strategy_state, step)
         ref_loss = reconstruction_loss(result_ref["image"], gt_images[ref_idx],
                                         ssim_fn, lpips_fn_or_none, cfg)
-
-
         d_corr = depth_correlation_loss(result_ref["depth"], mono_depths[ref_idx])
         ref_loss = ref_loss + cfg.loss_depth_corr_weight * d_corr
 
-
         ref_loss.backward()
         model.step_post_backward(step, result_ref["meta"])
-        loss_val = ref_loss.item()
+        # Accumulate per-step loss as a GPU scalar; sync ONCE at the end of
+        # the step. Original code called .item() per backward (N+1 syncs/step).
+        step_loss_gpu = ref_loss.detach()
 
         # Novel-view terms (Eq. 3, terms 2 & 3): all M views, per-paper weights.
         # No /N or /n_nov scaling — each view contributes λ_j of signal, and
         # the opacity reg runs at full weight to counteract M_α inflation.
+        # Per-view backward (not summed) keeps peak VRAM at one forward graph.
         if pseudo_gt[0] is not None:
             for nov_idx in range(n_nov):
                 w2c_nov = novel_w2c[nov_idx]
@@ -359,25 +346,22 @@ def run_stage1(cfg: RI3DConfig):
                 bg_mask = cached_bg_masks[nov_idx]
                 if bg_mask is not None:
                     # Anti-ratchet: A · (1-M_α) · M_b pushed toward zero.
-                    # Must be strong enough to shrink M_α faster than repair
-                    # supervision inflates it.
                     opacity_reg = (
                         result_nov["alpha"].squeeze(-1) * (1 - alpha_mask) * bg_mask
                     ).abs().mean()
                     view_loss = view_loss + cfg.loss_opacity_reg_weight * opacity_reg
 
                 view_loss.backward()
-                loss_val += view_loss.item()
+                step_loss_gpu = step_loss_gpu + view_loss.detach()
 
-        
         model.optimizer_step()
+        loss_val = step_loss_gpu.item()
         losses_history.append(loss_val)
 
         if (step + 1) % 200 == 0:
             print(f"  Step {step+1}: loss = {loss_val:.6f}, "
                   f"n_gaussians = {model.n_gaussians}")
 
-        
         if plateau.update(loss_val):
             print(f"\n  Plateau detected at step {step+1}, stopping Stage 1.")
             break

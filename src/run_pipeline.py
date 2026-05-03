@@ -206,10 +206,17 @@ def run_train_models(cfg: RI3DConfig, single_scene: bool = False):
         text_encoder.requires_grad_(False)
         vae.requires_grad_(False)
         unet.requires_grad_(False)
+        # Encode the rare-token prompt once upstream; shared across all scenes
+        # because cfg.repair_positive_prompt doesn't vary per scene. (Earlier
+        # version encoded "" here, then step5 ignored it and reloaded the text
+        # encoder per scene — wasted ~50 MB load + sec per scene.)
         with torch.no_grad():
-            tokens = tokenizer("", padding="max_length", max_length=77,
+            tokens = tokenizer(cfg.repair_positive_prompt, padding="max_length",
+                               max_length=77, truncation=True,
                                return_tensors="pt").input_ids.to(device)
             text_embeds = text_encoder(tokens)[0]
+        del text_encoder, tokenizer
+        torch.cuda.empty_cache()
 
         repair_components = {
             "vae": vae, "unet": unet,
@@ -219,7 +226,7 @@ def run_train_models(cfg: RI3DConfig, single_scene: bool = False):
             print(f"\n--- {sc.scene_name} ---")
             run_step5(sc, shared_components=repair_components)
 
-        del text_encoder, vae, unet, text_embeds, repair_components
+        del vae, unet, text_embeds, repair_components
         torch.cuda.empty_cache()
     else:
         print("Step 5: all scenes already have repair models.")
@@ -303,6 +310,12 @@ def run_single_step(step_num: int, cfg: RI3DConfig):
 
 
 def main():
+    import torch
+    # cuDNN benchmark: pick fastest conv algos per input shape. Steps 5 & 7
+    # used to set this themselves; lift to one place so it's always on for
+    # any entry path (single-step, train_models, full pipeline).
+    torch.backends.cudnn.benchmark = True
+
     parser = argparse.ArgumentParser(description="RI3D Pipeline")
     parser.add_argument("--scene", type=str, default=None, help="Path to a single scene directory")
     parser.add_argument("--dataset", type=str, default=None, help="Dataset root (all scenes)")
