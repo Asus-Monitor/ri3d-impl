@@ -36,7 +36,7 @@ Then install [DUSt3R](https://github.com/naver/dust3r) by following its README. 
 - `./croco`
 
 ## Usage
-Make a new folder with your scene name in dataset. Then place your three images there. Then run prep and optimize step.
+Make a new folder with your scene name in dataset. Then place your three images there. Then run the following:
 
 ```bash
 python src/run_pipeline.py --prep --scene dataset/your-scene 
@@ -44,6 +44,6 @@ python src/run_pipeline.py --train --scene dataset/your-scene
 python src/run_pipeline.py --optimize --scene dataset/your-scene
 ```
 
-Note: you can omit --scene and it will run steps across all scenes it finds (in a memory efficient way)
+Note: you can omit `--scene` and it will run steps across all scenes it finds (in a memory efficient way)
 
 This takes quite a while. with 3 input views and RTX 2060S, 30-40min per scene. This can surely be improved a lot and im working on that while also getting the quality up at the same time. So its eventually usable for gsplat video :D
