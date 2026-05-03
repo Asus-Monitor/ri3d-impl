@@ -264,21 +264,34 @@ def generate_l2o_trail_pairs(cfg: RI3DConfig, all_pairs: list, all_tags: list,
                                gt_images_render: list, gt_gpu_loo: list,
                                per_view_offsets: list, scene_scale: float,
                                loo_H: int, loo_W: int, H: int, W: int):
-    """Leave-two-out trail pairs from a single source view's splat slice.
+    """Leave-two-out trail pairs: trained view-i splats composited over a
+    frozen per-pixel background of the OTHER source views.
 
-    For each source view i:
-      - Init splats from view i's per-pixel slice ONLY (~1/N of the full init)
-      - Supervise on view i ALONE for cfg.repair_l2o_max_iters
-      - At each snapshot, render at every other source view j and pair with GT_j
+    Per view i:
+      - Background = per-pixel slices of all source views EXCEPT i (frozen,
+        never gets gradients). View j's own slice in this background renders
+        view j almost exactly at view j's pose — that gives the snapshot a
+        GT-aligned, full-coverage backdrop with no black holes.
+      - Perturbed = view i's per-pixel slice, trained on view i ALONE for
+        cfg.repair_l2o_max_iters with single-view L1.
+      - Snapshot = composite (background + perturbed) rendered at every other
+        source view j, paired with GT_j.
 
-    Single-view supervision leaves splats unconstrained in directions view i
-    can't see, so they drift along view-i ray bundles. Viewed from view j
-    those drifted splats project as trails extending past actual surfaces —
-    the same mechanism producing Stage 1 novel-view trails, except j is a
-    source view where we have GT.
+    Why composite (vs the prior single-view-only render):
+      Single-view-only had two failure modes that poisoned training:
+        1. Black background where view i's splats didn't cover view j's
+           frustum — repair model would learn to darken outputs.
+        2. Pose misalignment vs GT_j: with no cross-view depth constraint,
+           view i's splats drifted to wrong depths, so the projection at
+           view j shifted off the surface (whole render slightly skewed).
+      The frozen background fixes both: view j's per-pixel splats reconstruct
+      view j with full coverage at the correct DUSt3R pose, and view i's
+      drifts overlay AS trails on top — which is exactly what Stage 1 novel
+      views see (one view's splat errors over the others' coherent geometry).
 
     Pairs are appended to `all_pairs` in place.
     """
+    from gsplat import rasterization
     from gaussian_trainer import GaussianModel
 
     device = cfg.device
@@ -289,6 +302,7 @@ def generate_l2o_trail_pairs(cfg: RI3DConfig, all_pairs: list, all_tags: list,
     if not snapshot_steps:
         print("  L2O: no in-range snapshot iters, skipping")
         return
+    snapshot_set = set(snapshot_steps)
     max_step = max(snapshot_steps) + 1
 
     n_pairs_expected = n_src * (n_src - 1) * len(snapshot_steps)
@@ -299,8 +313,18 @@ def generate_l2o_trail_pairs(cfg: RI3DConfig, all_pairs: list, all_tags: list,
     for i in range(n_src):
         lo_start = per_view_offsets[i]
         lo_end = per_view_offsets[i + 1]
-        single_init = {k: v[lo_start:lo_end] for k, v in gaussians_init.items()}
 
+        # Frozen background: per-pixel splats from all source views EXCEPT i.
+        # Same shapes as gaussians_init keys; same raw param convention
+        # (scales = log, opacities = logit) — exp/sigmoid applied at the
+        # rasterization call below, after concat with the trained slice.
+        bg_dev = {
+            k: torch.cat([v[:lo_start], v[lo_end:]], dim=0).to(device)
+            for k, v in gaussians_init.items()
+        }
+
+        # Trainable perturbed: view i's per-pixel slice only.
+        single_init = {k: v[lo_start:lo_end] for k, v in gaussians_init.items()}
         model = GaussianModel(single_init, device)
         model.setup_optimizers(cfg)
         strategy, strategy_state = model.setup_strategy(cfg, scene_scale=scene_scale)
@@ -316,17 +340,40 @@ def generate_l2o_trail_pairs(cfg: RI3DConfig, all_pairs: list, all_tags: list,
             model.step_post_backward(step, result["meta"])
             model.optimizer_step()
 
-            if step in snapshot_steps:
-                with torch.no_grad():
-                    for j in range(n_src):
-                        if j == i:
-                            continue
-                        r = model.render(w2c_all[j], K_all[j], H, W)
-                        corrupted = r["image"].clamp(0, 1).cpu()
-                        all_pairs.append((corrupted, gt_images_render[j]))
-                        all_tags.append(f"l2o_trail/{i}->{j}@{step}")
+            if step not in snapshot_set:
+                continue
 
-        del model
+            with torch.no_grad():
+                # Composite raw params (concat along dim=0). Exp/sigmoid is
+                # applied here to mirror GaussianModel.render's convention.
+                comp_means  = torch.cat([bg_dev["means"],     model.params["means"].detach()], dim=0)
+                comp_quats  = torch.cat([bg_dev["quats"],     model.params["quats"].detach()], dim=0)
+                comp_scales = torch.cat([bg_dev["scales"],    model.params["scales"].detach()], dim=0)
+                comp_opacs  = torch.cat([bg_dev["opacities"], model.params["opacities"].detach()], dim=0)
+                comp_colors = torch.cat([bg_dev["colors"],    model.params["colors"].detach()], dim=0)
+
+                for j in range(n_src):
+                    if j == i:
+                        continue
+                    render_colors, _, _ = rasterization(
+                        means=comp_means,
+                        quats=comp_quats,
+                        scales=torch.exp(comp_scales),
+                        opacities=torch.sigmoid(comp_opacs),
+                        colors=comp_colors,
+                        viewmats=w2c_all[j].unsqueeze(0),
+                        Ks=K_all[j].unsqueeze(0),
+                        width=W, height=H,
+                        sh_degree=3,
+                        packed=True,
+                        near_plane=0.01, far_plane=1000.0,
+                        render_mode="RGB",
+                    )
+                    corrupted = render_colors[0, :, :, :3].clamp(0, 1).cpu()
+                    all_pairs.append((corrupted, gt_images_render[j]))
+                    all_tags.append(f"l2o_bg_trail/{i}->{j}@{step}")
+
+        del model, bg_dev
         torch.cuda.empty_cache()
 
 
@@ -351,7 +398,7 @@ def generate_all_scenes_data(cfg: RI3DConfig):
 
         pairs_path = scene_cfg.scene_output_dir() / "repair_training_data" / "training_pairs.pt"
         if pairs_path.exists():
-            print(f"  {scene_dir.name}: existing pairs are pre-L2O — regenerating")
+            print(f"  {scene_dir.name}: existing pairs use obsolete tag schema — regenerating")
             pairs_path.unlink()
         generate_leave_one_out_data(scene_cfg)
 
@@ -800,12 +847,13 @@ def test_repair_model(cfg: RI3DConfig):
 
 
 def _pairs_are_stale(cfg: RI3DConfig) -> bool:
-    """True iff training_pairs.pt is missing, lacks tags, or contains
-    pre-L2O 'novel_target/' tags from an earlier pipeline version.
-
-    Pre-L2O runs wrote novel_target pairs that depended on extra dataset
-    images; the new L2O setup uses only the 3 source views, so those legacy
-    pairs are obsolete and must be regenerated.
+    """True iff training_pairs.pt is missing or contains tags from an older
+    pipeline version that produced obsolete pair distributions:
+      - 'novel_target/' (pre-L2O: needed extra dataset images)
+      - 'l2o_trail/'    (first L2O pass: black backgrounds + pose
+                         misalignment from single-view supervision drift;
+                         superseded by 'l2o_bg_trail/' which composites a
+                         frozen per-pixel background of the other source views)
     """
     data_dir = cfg.scene_output_dir() / "repair_training_data"
     pairs = data_dir / "training_pairs.pt"
@@ -815,7 +863,8 @@ def _pairs_are_stale(cfg: RI3DConfig) -> bool:
     if not tags_path.exists():
         return True
     tags = torch.load(tags_path, weights_only=False)
-    if any(isinstance(t, str) and t.startswith("novel_target/") for t in tags):
+    obsolete = ("novel_target/", "l2o_trail/")
+    if any(isinstance(t, str) and t.startswith(obsolete) for t in tags):
         return True
     return False
 
@@ -825,7 +874,7 @@ def run_step5(cfg: RI3DConfig, shared_components=None):
     if _pairs_are_stale(cfg):
         pairs_path = cfg.scene_output_dir() / "repair_training_data" / "training_pairs.pt"
         if pairs_path.exists():
-            print(f"  existing pairs are pre-L2O — regenerating")
+            print(f"  existing pairs use obsolete tag schema — regenerating")
             pairs_path.unlink()
         generate_leave_one_out_data(cfg)
     train_repair_model(cfg, shared_components=shared_components)
