@@ -29,11 +29,11 @@ Install Python dependencies:
 pip install -r requirements.txt
 ```
 
-Then install [DUSt3R](https://github.com/naver/dust3r) by following its README. Once it's set up, move its source folders into this repo so the following paths exist:
+Then install [DUSt3R](https://github.com/naver/dust3r) by following its README or using `utils/install_dust3r.sh`. Once it's set up, move its source folders into this repo so the following paths exist:
 
 - `src/dust3r_visloc`
-- `./dust3r`
-- `./croco`
+- `src/dust3r`
+- `src/croco`
 
 ## Usage
 Make a new folder with your scene name in dataset. Then place your three images there. Then run the following:
