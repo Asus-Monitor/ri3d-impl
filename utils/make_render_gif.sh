@@ -10,7 +10,7 @@ set -euo pipefail
 # they don't add height or width to the composition.
 
 OUT="${OUT:-assets/bonsai_pipeline.gif}"
-DELAY="${DELAY:-40}"
+FPS="${FPS:-1}"
 
 PARTS=(
     "static:input:output/bonsai/stage1_renders/final_input_*.png"
@@ -131,5 +131,5 @@ for f in $(seq 0 $((N_FRAMES - 1))); do
     frames+=("$frame_path")
 done
 
-magick -delay "$DELAY" -loop 0 "${frames[@]}" -layers Optimize "$OUT"
+gifski --fps "$FPS" -o "$OUT" "${frames[@]}"
 echo "Wrote $OUT (${N_FRAMES} frames)"
