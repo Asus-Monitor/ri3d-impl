@@ -44,9 +44,11 @@ def generate_leave_one_out_data(cfg: RI3DConfig):
 
     device = cfg.device
     fused_depth = torch.load(out_dir / "fused_depths" / "fused_depth_000.pt", weights_only=True)
-    H, W = fused_depth.shape
+    H_native, W_native = fused_depth.shape
+    from utils import compute_render_hw, scale_intrinsics
+    H, W = compute_render_hw((H_native, W_native), cfg.render_short_side)
 
-    
+
     gt_images_render = []
     for ip in image_paths:
         img = Image.open(ip).convert("RGB")
@@ -59,13 +61,13 @@ def generate_leave_one_out_data(cfg: RI3DConfig):
 
 
     w2c_all = torch.linalg.inv(poses).to(device)
-    K_all = intrinsics.to(device)
+    K_all = scale_intrinsics(intrinsics, H_native, W_native, H, W).to(device)
 
     s = cfg.loo_render_scale
     loo_H, loo_W = int(H * s), int(W * s)
     loo_K_all = K_all.clone()
-    loo_K_all[:, 0, :] *= s  
-    loo_K_all[:, 1, :] *= s  
+    loo_K_all[:, 0, :] *= s
+    loo_K_all[:, 1, :] *= s
 
     
     gt_gpu_loo = []
@@ -845,6 +847,16 @@ def _pairs_are_stale(cfg: RI3DConfig) -> bool:
         return True
     if cfg.loo_polish_iters > 0 and cfg.loo_polish_n_snapshots > 0:
         if not any(isinstance(t, str) and t.startswith("loo_polish/") for t in tags):
+            return True
+    # Render-res change: pair tensors are at the snapshot res. If that no
+    # longer matches the current cfg-derived render H, W, regenerate.
+    fd_path = cfg.scene_output_dir() / "fused_depths" / "fused_depth_000.pt"
+    if fd_path.exists():
+        from utils import compute_render_hw
+        fd = torch.load(fd_path, weights_only=True)
+        H_target, W_target = compute_render_hw(fd.shape, cfg.render_short_side)
+        sample = torch.load(pairs, weights_only=False)[0][0]
+        if tuple(sample.shape[:2]) != (H_target, W_target):
             return True
     return False
 

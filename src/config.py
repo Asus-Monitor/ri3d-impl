@@ -23,6 +23,13 @@ class RI3DConfig:
     # Image size (diffusion models operate at 512x512)
     diffusion_size: int = 512
     render_size: tuple = (512, 512)  # H, W for 3DGS rendering
+    # Render short side. Render H, W is derived from this + per-scene aspect
+    # (rounded to mults of 8 for diffusion compat). Set to 512 so render res
+    # matches diffusion training res — no upsample/downsample round-trip in
+    # repair calls. DUSt3R is still capped at 336x512 (its model's input cap),
+    # so depth maps and per-pixel init stay at that res; only the rasterization
+    # and GT loading happen at the higher res.
+    render_short_side: int = 512
 
     # DUSt3R
     dust3r_model: str = "naver/DUSt3R_ViTLarge_BaseDecoder_512_dpt"
@@ -87,13 +94,12 @@ class RI3DConfig:
     # Leave-one-out training for repair
     loo_initial_iters: int = 6000  # iters before re-adding left-out view
     loo_total_iters: int = 10000   # total iters for leave-one-out 3DGS
-    # LOO 3DGS training resolution scale. Lower = faster rasterization.
-    # 0.75 is the speed/quality middle ground: ~1.7x faster training iters
-    # (rasterization is O(pixel_count)) with minor blur in the model state at
-    # snapshot time. Snapshots themselves are still rendered at full res, so
-    # the corrupted/clean pair resolution is unchanged. 0.5 is aggressive
-    # (~3x faster but pairs become noticeably softer); 1.0 matches paper.
-    loo_render_scale: float = 0.75
+    # LOO 3DGS training resolution scale. 1.0 = render at full target res
+    # during training (paper-faithful). Below 1.0 trades training pixel count
+    # for speed; snapshots are still saved at full res so pair quality is
+    # unaffected, but the model state at snapshot time is from a coarser
+    # rasterization, so snapshots look slightly softer.
+    loo_render_scale: float = 1.0
 
     # Polish phase: extra iters past loo_total_iters where held-out view is
     # included from step 0 of the phase. By the end the held-out has been seen

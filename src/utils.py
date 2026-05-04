@@ -184,8 +184,43 @@ def compute_camera_weights(novel_c2w: torch.Tensor,
     return weights.clamp(0.1, 1.0)
 
 
+def compute_render_hw(depth_shape: tuple, short_side: int) -> tuple[int, int]:
+    """Render (H, W) at `short_side`, preserving depth aspect, mults of 8."""
+    H_d, W_d = depth_shape
+    if H_d <= W_d:
+        H, W = short_side, round(W_d * short_side / H_d)
+    else:
+        W, H = short_side, round(H_d * short_side / W_d)
+    return (H // 8) * 8, (W // 8) * 8
+
+
+def scale_intrinsics(K: torch.Tensor, H_old: int, W_old: int,
+                      H_new: int, W_new: int) -> torch.Tensor:
+    """Scale (..., 3, 3) intrinsics from one image plane to another."""
+    K = K.clone()
+    sx, sy = W_new / W_old, H_new / H_old
+    K[..., 0, 0] *= sx
+    K[..., 1, 1] *= sy
+    K[..., 0, 2] *= sx
+    K[..., 1, 2] *= sy
+    return K
+
+
+def _resize_depth(d: torch.Tensor, H: int, W: int) -> torch.Tensor:
+    """Bilinear resize a (H_old, W_old) depth tensor to (H, W)."""
+    return F.interpolate(
+        d.float().unsqueeze(0).unsqueeze(0), size=(H, W),
+        mode="bilinear", align_corners=False,
+    ).squeeze()
+
+
 def load_scene_data(cfg: RI3DConfig):
     """Load the per-scene tensors shared by stage1/stage2 optimization.
+
+    Render res is derived from cfg.render_short_side (not depth res). Depths
+    are upsampled and intrinsics scaled to match. DUSt3R/init stay at native
+    depth res — only rasterization, GT loading, and depth supervision use the
+    target render res.
 
     Returns dict with: image_paths, poses, intrinsics, n_images, H, W,
     gt_images, mono_depths, out_dir.
@@ -195,14 +230,17 @@ def load_scene_data(cfg: RI3DConfig):
 
     image_paths = cfg.load_image_paths()
     poses = torch.load(out_dir / "dust3r_poses.pt", weights_only=True).float().to(device)
-    intrinsics = torch.load(out_dir / "dust3r_intrinsics.pt", weights_only=True).float().to(device)
+    K_native = torch.load(out_dir / "dust3r_intrinsics.pt", weights_only=True).float()
     n_images = len(image_paths)
 
     fused_depth_0 = torch.load(out_dir / "fused_depths" / "fused_depth_000.pt", weights_only=True)
-    H, W = fused_depth_0.shape
+    H_native, W_native = fused_depth_0.shape
+    H, W = compute_render_hw((H_native, W_native), cfg.render_short_side)
+    intrinsics = scale_intrinsics(K_native, H_native, W_native, H, W).to(device)
 
     gt_images = load_gt_images(image_paths, H, W, device)
-    mono_depths = load_mono_depths(out_dir, n_images, device)
+    mono_native = load_mono_depths(out_dir, n_images, device)
+    mono_depths = [_resize_depth(d, H, W) for d in mono_native]
 
     return {
         "out_dir": out_dir,
