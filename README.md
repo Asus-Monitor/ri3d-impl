@@ -46,4 +46,13 @@ python src/run_pipeline.py --optimize --scene dataset/your-scene
 
 Note: you can omit `--scene` and it will run steps across all scenes it finds (in a memory efficient way)
 
+`--train` runs all three training stages (LOO data, repair model, inpainting model). If you want to run only some of them, use the granular flags — they compose:
+
+```bash
+python src/run_pipeline.py --train_loo --scene dataset/your-scene      # LOO pairs only
+python src/run_pipeline.py --train_repair --scene dataset/your-scene   # repair model only (needs LOO pairs)
+python src/run_pipeline.py --train_inpaint --scene dataset/your-scene  # inpainting model only
+python src/run_pipeline.py --train_loo --train_repair --scene dataset/your-scene  # any combination
+```
+
 This takes quite a while. with 3 input views and RTX 2060S, 30-40min per scene. This can surely be improved a lot and im working on that while also getting the quality up at the same time. So its eventually usable for gsplat video :D

@@ -383,32 +383,6 @@ def generate_l2o_trail_pairs(cfg: RI3DConfig, all_pairs: list, all_tags: list,
         torch.cuda.empty_cache()
 
 
-def generate_all_scenes_data(cfg: RI3DConfig):
-    """Generate leave-one-out data for ALL scenes."""
-    scenes = cfg.list_scenes()
-    print(f"Generating repair training data for {len(scenes)} scenes...")
-    for scene_dir in scenes:
-        scene_cfg = RI3DConfig(
-            scene_dir=scene_dir, dataset_dir=cfg.dataset_dir,
-            output_dir=cfg.output_dir, n_views=cfg.n_views,
-            device=cfg.device, dtype=cfg.dtype,
-        )
-
-        if not (scene_cfg.scene_output_dir() / "init_gaussians.pt").exists():
-            print(f"  Skipping {scene_dir.name}: run steps 1-4 first")
-            continue
-
-        if not _pairs_are_stale(scene_cfg):
-            print(f"  Skipping {scene_dir.name}: training pairs already current")
-            continue
-
-        pairs_path = scene_cfg.scene_output_dir() / "repair_training_data" / "training_pairs.pt"
-        if pairs_path.exists():
-            print(f"  {scene_dir.name}: existing pairs use obsolete tag schema — regenerating")
-            pairs_path.unlink()
-        generate_leave_one_out_data(scene_cfg)
-
-
 def train_repair_model(cfg: RI3DConfig, shared_components=None):
     """Train a per-scene repair model (full ControlNet fine-tuning) on leave-one-out data.
 
@@ -817,63 +791,9 @@ def test_repair_model(cfg: RI3DConfig):
     print(f"Saved repair test results to {test_dir}")
 
 
-def _pairs_are_stale(cfg: RI3DConfig) -> bool:
-    """True iff training_pairs.pt is missing or doesn't match the current
-    pipeline's expected tag distribution.
-
-    Obsolete tag prefixes (force regeneration):
-      - 'novel_target/' (pre-L2O: needed extra dataset images)
-      - 'l2o_trail/'    (first L2O pass: black backgrounds + pose
-                         misalignment from single-view supervision drift;
-                         superseded by 'l2o_bg_trail/' which composites a
-                         frozen per-pixel background of the other source views)
-
-    Missing-required-prefix (force regeneration):
-      - 'loo_polish/'   subtle-corruption pairs from extended LOO training;
-                         pre-polish pair pools skew heavy and produce a repair
-                         model that over-corrects near-clean inputs.
-    """
-    data_dir = cfg.scene_output_dir() / "repair_training_data"
-    pairs = data_dir / "training_pairs.pt"
-    tags_path = data_dir / "training_pair_tags.pt"
-    if not pairs.exists():
-        return True
-    if not tags_path.exists():
-        return True
-    tags = torch.load(tags_path, weights_only=False)
-    obsolete = ("novel_target/", "l2o_trail/")
-    if any(isinstance(t, str) and t.startswith(obsolete) for t in tags):
-        return True
-    if cfg.loo_polish_iters > 0 and cfg.loo_polish_n_snapshots > 0:
-        if not any(isinstance(t, str) and t.startswith("loo_polish/") for t in tags):
-            return True
-    # Render-res change: pair tensors are at the snapshot res. If that no
-    # longer matches the current cfg-derived render H, W, regenerate.
-    fd_path = cfg.scene_output_dir() / "fused_depths" / "fused_depth_000.pt"
-    if fd_path.exists():
-        from utils import compute_render_hw
-        fd = torch.load(fd_path, weights_only=True)
-        H_target, W_target = compute_render_hw(fd.shape, cfg.render_short_side)
-        sample = torch.load(pairs, weights_only=False)[0][0]
-        if tuple(sample.shape[:2]) != (H_target, W_target):
-            return True
-    # Init-density change: if init_gaussians.pt was regenerated after the
-    # cached pairs, splat count differs and snapshot content is different
-    # even at the same render res.
-    init_path = cfg.scene_output_dir() / "init_gaussians.pt"
-    if init_path.exists() and init_path.stat().st_mtime > pairs.stat().st_mtime:
-        return True
-    return False
-
-
 def run_step5(cfg: RI3DConfig, shared_components=None):
-    """Full step 5 for a single scene: generate data, train, test."""
-    if _pairs_are_stale(cfg):
-        pairs_path = cfg.scene_output_dir() / "repair_training_data" / "training_pairs.pt"
-        if pairs_path.exists():
-            print(f"  existing pairs use obsolete tag schema — regenerating")
-            pairs_path.unlink()
-        generate_leave_one_out_data(cfg)
+    """Full step 5 for a single scene: generate LOO data, train, test."""
+    generate_leave_one_out_data(cfg)
     train_repair_model(cfg, shared_components=shared_components)
     test_repair_model(cfg)
 
@@ -894,8 +814,9 @@ if __name__ == "__main__":
                      n_views=args.n_views)
 
     if args.data_only:
-        generate_all_scenes_data(cfg)
+        generate_leave_one_out_data(cfg)
     elif args.train_only:
         train_repair_model(cfg)
+        test_repair_model(cfg)
     else:
         run_step5(cfg)

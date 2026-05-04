@@ -4,8 +4,16 @@ Workflow:
   1. Prep all scenes (steps 1-4 per scene):
        python run_pipeline.py --prep
 
-  2. Train shared models (steps 5+7 on all scenes combined):
-       python run_pipeline.py --train_models
+  2. Train per-scene models. The three stages compose:
+       --train_loo      LOO image-pair generation (step 5 data)
+       --train_repair   Repair ControlNet fine-tune (step 5 train; needs LOO pairs)
+       --train_inpaint  Inpainting UNet fine-tune (step 7)
+       --train          shorthand for all three
+     Across multiple scenes, each stage runs scene-by-scene with the heavy
+     diffusion components loaded once per stage (no model reloads).
+       python run_pipeline.py --train                       # all scenes, all stages
+       python run_pipeline.py --train_repair --scene X      # one scene, repair only
+       python run_pipeline.py --train_loo --train_inpaint   # all scenes, two stages
 
   3. Optimize a specific scene (steps 6+8):
        python run_pipeline.py --scene dataset/garden --optimize
@@ -157,41 +165,55 @@ def run_prep_all_scenes(cfg: RI3DConfig):
         print("Step 4: all scenes already done.")
 
 
-def run_train_models(cfg: RI3DConfig, single_scene: bool = False):
-    """Train per-scene repair + inpainting models (full fine-tuning).
+def run_train(cfg: RI3DConfig, *, do_loo: bool, do_repair: bool, do_inpaint: bool,
+              single_scene: bool = False):
+    """Run requested training stages for one or all scenes.
 
-    Loads frozen SD components once and shares them across scenes to avoid
-    redundant model loading. Each scene gets its own fine-tuned weights.
+    Stages run in dependency order (loo → repair → inpaint). Across multiple
+    scenes, each stage iterates scene-by-scene with the heavy diffusion
+    components loaded once per stage — no per-scene model reloads.
 
-    If single_scene=True, only trains for cfg's scene (from --scene flag).
+    Stages that haven't been requested are simply skipped; whatever is on
+    disk for the unrequested stages stays untouched. Stages that ARE
+    requested always run for every ready scene (no auto-skip / no
+    staleness detection — invoke explicitly).
     """
     import torch
-    from step5_repair_model import run_step5
-    from step7_inpainting_model import run_step7
 
     if single_scene:
         scene_cfgs = [cfg]
     else:
         scene_cfgs = _build_scene_cfgs(cfg)
-    # Only train for scenes that have completed prep (steps 1-4)
     ready = [sc for sc in scene_cfgs
              if (sc.scene_output_dir() / "init_gaussians.pt").exists()]
     if not ready:
         print("No prepared scenes found. Run --prep first.")
         return
 
+    requested = [n for n, on in (("loo", do_loo), ("repair", do_repair),
+                                  ("inpaint", do_inpaint)) if on]
     print(f"\n{'='*60}")
-    print(f"  Training per-scene models ({len(ready)} scenes)")
+    print(f"  Training [{', '.join(requested)}] over {len(ready)} scene(s)")
     print(f"{'='*60}")
 
-    # --- Step 5: Repair models (share frozen VAE + UNet across scenes) ---
-    need_repair = [sc for sc in ready
-                   if not (sc.scene_output_dir() / "repair_model" / "controlnet").exists()]
-    if need_repair:
-        print(f"\n--- Step 5: Repair Model — {len(need_repair)} scenes ---")
+    # --- LOO data generation (no diffusion components — gsplat only) ---
+    if do_loo:
+        from step5_repair_model import generate_leave_one_out_data
+        print(f"\n--- LOO data — {len(ready)} scenes ---")
+        for sc in ready:
+            print(f"\n--- {sc.scene_name} ---")
+            generate_leave_one_out_data(sc)
+
+    # --- Repair model: full ControlNet fine-tune ---
+    # Share frozen SD 1.5 (VAE + UNet) and the rare-token text embedding
+    # across scenes — they don't vary per scene and reloading wastes ~50 MB
+    # + multiple seconds each.
+    if do_repair:
+        from step5_repair_model import train_repair_model, test_repair_model
         from diffusers import AutoencoderKL, UNet2DConditionModel, DDPMScheduler
         from transformers import CLIPTextModel, CLIPTokenizer
 
+        print(f"\n--- Repair Model — {len(ready)} scenes ---")
         dtype = cfg.dtype
         device = cfg.device
         print("Loading shared SD 1.5 components (frozen)...")
@@ -206,10 +228,6 @@ def run_train_models(cfg: RI3DConfig, single_scene: bool = False):
         text_encoder.requires_grad_(False)
         vae.requires_grad_(False)
         unet.requires_grad_(False)
-        # Encode the rare-token prompt once upstream; shared across all scenes
-        # because cfg.repair_positive_prompt doesn't vary per scene. (Earlier
-        # version encoded "" here, then step5 ignored it and reloaded the text
-        # encoder per scene — wasted ~50 MB load + sec per scene.)
         with torch.no_grad():
             tokens = tokenizer(cfg.repair_positive_prompt, padding="max_length",
                                max_length=77, truncation=True,
@@ -222,23 +240,21 @@ def run_train_models(cfg: RI3DConfig, single_scene: bool = False):
             "vae": vae, "unet": unet,
             "text_embeds": text_embeds, "noise_scheduler": noise_scheduler,
         }
-        for sc in need_repair:
+        for sc in ready:
             print(f"\n--- {sc.scene_name} ---")
-            run_step5(sc, shared_components=repair_components)
+            train_repair_model(sc, shared_components=repair_components)
+            test_repair_model(sc)
 
         del vae, unet, text_embeds, repair_components
         torch.cuda.empty_cache()
-    else:
-        print("Step 5: all scenes already have repair models.")
 
-    # --- Step 7: Inpainting models (share SD inpainting components) ---
-    need_inpaint = [sc for sc in ready
-                    if not (sc.scene_output_dir() / "inpainting_model" / "config.json").exists()]
-    if need_inpaint:
-        print(f"\n--- Step 7: Inpainting Model — {len(need_inpaint)} scenes ---")
+    # --- Inpainting model: full UNet fine-tune (RealFill-style) ---
+    if do_inpaint:
+        from step7_inpainting_model import train_inpainting_model, test_inpainting_model
         from diffusers import AutoencoderKL, DDPMScheduler
         from transformers import CLIPTextModel, CLIPTokenizer
 
+        print(f"\n--- Inpainting Model — {len(ready)} scenes ---")
         dtype = cfg.dtype
         device = cfg.device
         inpaint_model_id = "runwayml/stable-diffusion-inpainting"
@@ -260,14 +276,13 @@ def run_train_models(cfg: RI3DConfig, single_scene: bool = False):
             "vae": vae, "text_embeds": text_embeds,
             "noise_scheduler": noise_scheduler,
         }
-        for sc in need_inpaint:
+        for sc in ready:
             print(f"\n--- {sc.scene_name} ---")
-            run_step7(sc, shared_components=inpaint_components)
+            train_inpainting_model(sc, shared_components=inpaint_components)
+            test_inpainting_model(sc)
 
         del text_encoder, vae, text_embeds, inpaint_components
         torch.cuda.empty_cache()
-    else:
-        print("Step 7: all scenes already have inpainting models.")
 
 
 def run_optimize_scene(cfg: RI3DConfig):
@@ -313,7 +328,7 @@ def main():
     import torch
     # cuDNN benchmark: pick fastest conv algos per input shape. Steps 5 & 7
     # used to set this themselves; lift to one place so it's always on for
-    # any entry path (single-step, train_models, full pipeline).
+    # any entry path (single-step, --train, full pipeline).
     torch.backends.cudnn.benchmark = True
 
     parser = argparse.ArgumentParser(description="RI3D Pipeline")
@@ -327,7 +342,14 @@ def main():
 
     # Mode flags
     parser.add_argument("--prep", action="store_true", help="Run steps 1-4 for all scenes")
-    parser.add_argument("--train_models", action="store_true", help="Train shared models (steps 5+7)")
+    parser.add_argument("--train", action="store_true",
+                        help="Run all three training stages (LOO data + repair + inpaint)")
+    parser.add_argument("--train_loo", action="store_true",
+                        help="Generate leave-one-out training pairs (step 5 data)")
+    parser.add_argument("--train_repair", action="store_true",
+                        help="Train per-scene repair ControlNet (step 5; needs LOO pairs)")
+    parser.add_argument("--train_inpaint", action="store_true",
+                        help="Train per-scene inpainting UNet (step 7)")
     parser.add_argument("--optimize", action="store_true", help="Run optimization (steps 6+8) for --scene")
     parser.add_argument("--test_repair", action="store_true", help="Test repair model only (no training)")
 
@@ -336,6 +358,12 @@ def main():
     parser.add_argument("--only", action="store_true", help="Run only the specified --step")
 
     args = parser.parse_args()
+
+    # --train is shorthand for all three sub-stages.
+    do_loo = args.train_loo or args.train
+    do_repair = args.train_repair or args.train
+    do_inpaint = args.train_inpaint or args.train
+    train_requested = do_loo or do_repair or do_inpaint
 
     # Validate: comma-separated filenames only with --scene
     is_filename_list = not args.n_views.isdigit()
@@ -389,9 +417,10 @@ def main():
             run_prep_all_scenes(cfg)
         return
 
-    # Train mode: steps 5+7
-    if args.train_models:
-        run_train_models(cfg, single_scene=args.scene is not None)
+    # Train mode: any combination of --train_loo / --train_repair / --train_inpaint
+    if train_requested:
+        run_train(cfg, do_loo=do_loo, do_repair=do_repair, do_inpaint=do_inpaint,
+                  single_scene=args.scene is not None)
         return
 
     # Optimize mode: steps 6+8 for one scene
@@ -403,11 +432,11 @@ def main():
 
     # Default: full pipeline for one scene (using all scenes for model training)
     if args.scene is None:
-        parser.error("Provide --scene, or use --prep / --train_models / --optimize")
+        parser.error("Provide --scene, or use --prep / --train[_loo|_repair|_inpaint] / --optimize")
 
     # Full pipeline
     run_prep_all_scenes(cfg)
-    run_train_models(cfg)
+    run_train(cfg, do_loo=True, do_repair=True, do_inpaint=True)
     run_optimize_scene(cfg)
 
     ckpt = cfg.scene_output_dir() / "checkpoints" / "final_checkpoint.pt"
