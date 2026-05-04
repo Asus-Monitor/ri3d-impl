@@ -13,9 +13,9 @@ OUT="${OUT:-assets/bonsai_pipeline.gif}"
 DELAY="${DELAY:-40}"
 
 PARTS=(
-    "static:input:output/bonsai/stage1_renders.1/final_input_*.png"
+    "static:input:output/bonsai/stage1_renders/final_input_*.png"
     "frames:pre cleanup:../stage1_without_cleanup/final_novel_*.png"
-    "frames:post cleanup:output/bonsai/stage1_renders.1/final_novel_*.png"
+    "frames:post cleanup:output/bonsai/stage1_renders/final_novel_*.png"
 )
 
 LABEL_PT=32
@@ -79,7 +79,9 @@ for i in "${!KINDS[@]}"; do
         w=$(magick identify -format "%w" "$stacked")
     else
         STATIC_IMAGES[$i]=""
-        w=$(magick identify -format "%w" "${files[0]}")
+        natural_w=$(magick identify -format "%w" "${files[0]}")
+        natural_h=$(magick identify -format "%h" "${files[0]}")
+        w=$((natural_w * REF_H / natural_h))
     fi
     PART_WIDTHS[$i]=$w
 done
@@ -107,6 +109,7 @@ for f in $(seq 0 $((N_FRAMES - 1))); do
         fi
         panel="$tmpdir/panel_${f}_${i}.png"
         magick "$src" \
+            -resize "x${REF_H}" \
             -gravity north -fill white -undercolor "$UNDERCOLOR" \
             -pointsize "$LABEL_PT" \
             -annotate "+0+${LABEL_OFFSET}" " ${LABELS[$i]} " \

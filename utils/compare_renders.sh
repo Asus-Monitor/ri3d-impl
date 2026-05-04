@@ -66,20 +66,43 @@ shopt -s nullglob
 tmpdir=$(mktemp -d)
 trap 'rm -rf "$tmpdir"' EXIT
 
+declare -A SEEN_NAMES
+ALL_NAMES=()
 for dir in "${DIRS[@]}"; do
-    label=$(basename "$dir")
     images=("$dir"/$PATTERN)
     if [ ${#images[@]} -eq 0 ]; then
         echo "No images matching '$PATTERN' in $dir" >&2
         exit 1
     fi
-
     for img in "${images[@]}"; do
         name=$(basename "$img")
-        out="$OUT_DIR/$name"
+        if [ -z "${SEEN_NAMES[$name]:-}" ]; then
+            SEEN_NAMES[$name]=1
+            ALL_NAMES+=("$name")
+        fi
+    done
+done
+
+for name in "${ALL_NAMES[@]}"; do
+    # Find smallest height across all dirs containing this filename;
+    # all panels are scaled to that height so +append aligns cleanly.
+    min_h=0
+    for dir in "${DIRS[@]}"; do
+        [ -f "$dir/$name" ] || continue
+        h=$(magick identify -format "%h" "$dir/$name")
+        if [ "$min_h" -eq 0 ] || [ "$h" -lt "$min_h" ]; then
+            min_h=$h
+        fi
+    done
+
+    out="$OUT_DIR/$name"
+    for dir in "${DIRS[@]}"; do
+        [ -f "$dir/$name" ] || continue
+        label=$(basename "$dir")
         labeled="$tmpdir/$name"
 
-        magick "$img" \
+        magick "$dir/$name" \
+            -resize "x${min_h}" \
             -gravity north -pointsize 32 -fill white -undercolor '#00000080' \
             -annotate +0+20 " $label " \
             "$labeled"
@@ -89,6 +112,6 @@ for dir in "${DIRS[@]}"; do
         else
             cp "$labeled" "$out"
         fi
-        echo "Wrote $out"
     done
+    echo "Wrote $out"
 done
