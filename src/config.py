@@ -90,6 +90,16 @@ class RI3DConfig:
     loo_total_iters: int = 10000   # total iters for leave-one-out 3DGS
     loo_render_scale: float = 1.0     # LOO 3DGS training resolution scale (1.0 = full res)
 
+    # Polish phase: extra iters past loo_total_iters where held-out view is
+    # included from step 0 of the phase. By the end the held-out has been seen
+    # for loo_polish_iters more iters, so its render is very close to GT — these
+    # snapshots are the "near-clean → identity" subtle-corruption pairs the
+    # model otherwise lacks (heavy/light/blob/L2O all skew toward heavier
+    # corruption). Teaches the model to do nothing when the input is already
+    # close to clean, instead of always doing big edits.
+    loo_polish_iters: int = 3000
+    loo_polish_n_snapshots: int = 10
+
     # Leave-two-out (L2O) trail augmentation for repair training (step5).
     # For each source view i, train a splat model on view i ALONE from view
     # i's per-pixel init slice, then snapshot renders at every other source
@@ -149,20 +159,6 @@ class RI3DConfig:
     plateau_window: int = 400      # match refresh interval so window spans a full cycle
     plateau_threshold: float = 5e-4  # min relative improvement to continue
     plateau_min_iters: int = 2000   # run at least half the max iters before allowing early stop
-
-    # 3DGS densification. Disabled by default: paper §4.1 initializes one
-    # Gaussian per pixel per input image (already ~500k for 3 images @ ~400x
-    # resolution). §8.3 specifies no densification schedule, and the whole
-    # point of the paper's dense init is that standard 3DGS densification —
-    # designed for sparse COLMAP points ~10k — becomes redundant capacity
-    # bloat. With 500k Gaussians already, aggressive densification lets the
-    # representation fit hallucinated pseudo-GTs perfectly, defeating the
-    # opacity reg anti-ratchet.
-    densify_start: int = 99999  # never (paper uses dense init as capacity budget)
-    densify_stop: int = 99999
-    densify_interval: int = 100
-    densify_grad_threshold: float = 0.0002
-    densify_reset_every: int = 1000  # reset opacities to allow pruning
 
     # Checkpointing
     checkpoint_dir: Path = None

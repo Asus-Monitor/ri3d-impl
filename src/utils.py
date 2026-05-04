@@ -6,7 +6,6 @@ Consolidates code that was duplicated across step files:
   - estimate_mono_depth / clear_mono_depth_cache: monocular depth (was in step8)
   - load_gt_images: GT image loading at render resolution (was in step5, step6, step8)
   - load_mono_depths: mono depth loading with convention fix (was in step6, step8)
-  - compute_scene_scale: from camera positions (was in step5, step6, step8)
 """
 from pathlib import Path
 import numpy as np
@@ -161,13 +160,6 @@ def load_mono_depths(out_dir: Path, n_images: int,
         md = 1.0 / (md + 1e-6)
         mono_depths.append(md.to(device))
     return mono_depths
-
-
-def compute_scene_scale(poses: torch.Tensor) -> float:
-    """Compute scene scale from camera positions (for densification thresholds)."""
-    cam_positions = poses[:, :3, 3]
-    scale = (cam_positions - cam_positions.mean(dim=0)).norm(dim=1).mean().item()
-    return max(scale, 0.1)
 
 
 def compute_camera_weights(novel_c2w: torch.Tensor,

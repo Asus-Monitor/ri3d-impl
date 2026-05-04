@@ -42,7 +42,7 @@ from gaussian_trainer import (
 from step4_gaussian_init import generate_elliptical_cameras, compute_scene_center
 from utils import (
     prepare_tensor_for_pipeline,
-    load_scene_data, compute_scene_scale,
+    load_scene_data,
     compute_camera_weights, estimate_mono_depth,
     archive_dir,
 )
@@ -186,10 +186,6 @@ def run_stage1(cfg: RI3DConfig):
     model = GaussianModel(gaussians_init, device)
     model.setup_optimizers(cfg)
 
-    scene_scale = compute_scene_scale(poses)
-    print(f"  Scene scale: {scene_scale:.4f}")
-    strategy, strategy_state = model.setup_strategy(cfg, scene_scale=scene_scale)
-
     ssim_fn = SSIMLoss().to(device)
     lpips_fn = LPIPSLoss(device)
 
@@ -231,7 +227,6 @@ def run_stage1(cfg: RI3DConfig):
     print(f"Input views: {n_images}, Novel views: {n_nov}")
     print(f"Max iters: {cfg.stage1_max_iters}, warmup: {warmup}, refresh every {cfg.stage1_refresh_interval} iters after warmup")
     print(f"Repair strength: {s_max:.2f} → {s_min:.2f} (adaptive per refresh)")
-    print(f"Densify: {cfg.densify_start}-{cfg.densify_stop}, reset every {cfg.densify_reset_every}")
 
     for step in tqdm(range(cfg.stage1_max_iters), desc="Stage 1"):
 
@@ -307,15 +302,13 @@ def run_stage1(cfg: RI3DConfig):
         use_lpips = (step % 10 == 0)
         lpips_fn_or_none = lpips_fn if use_lpips else None
 
-        result_ref = model.render_for_optim(w2c_ref, K_ref, H, W,
-                                             strategy, strategy_state, step)
+        result_ref = model.render_for_loss(w2c_ref, K_ref, H, W)
         ref_loss = reconstruction_loss(result_ref["image"], gt_images[ref_idx],
                                         ssim_fn, lpips_fn_or_none, cfg)
         d_corr = depth_correlation_loss(result_ref["depth"], mono_depths[ref_idx])
         ref_loss = ref_loss + cfg.loss_depth_corr_weight * d_corr
 
         ref_loss.backward()
-        model.step_post_backward(step, result_ref["meta"])
         # Accumulate per-step loss as a GPU scalar; sync ONCE at the end of
         # the step. Original code called .item() per backward (N+1 syncs/step).
         step_loss_gpu = ref_loss.detach()

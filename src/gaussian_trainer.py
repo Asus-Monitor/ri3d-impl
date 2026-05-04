@@ -11,7 +11,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from gsplat import rasterization, DefaultStrategy
+from gsplat import rasterization
 from gsplat.exporter import sh2rgb
 import lpips as lpips_module
 
@@ -103,60 +103,10 @@ class GaussianModel:
 
         return result
 
-    def render_for_optim(self, w2c: torch.Tensor, K: torch.Tensor, H: int, W: int,
-                          strategy: DefaultStrategy, strategy_state: dict, step: int,
-                          bg_color: torch.Tensor | None = None,
-                          render_mode: str = "RGB+D") -> dict:
-        """Render with densification hooks for optimization (input views only).
-
-        Calls strategy.step_pre_backward to accumulate gradient statistics
-        for adaptive density control (splitting/cloning/pruning).
-        Only use this for input views with real ground truth.
-
-        Args:
-            render_mode: "RGB+D" (default) includes depth, "RGB" skips it for speed.
-        """
-        viewmats = w2c.unsqueeze(0).to(self.device)
-        Ks = K.unsqueeze(0).to(self.device)
-        backgrounds = bg_color.unsqueeze(0) if bg_color is not None else None
-
-        render_colors, render_alphas, meta = rasterization(
-            means=self.params["means"],
-            quats=self.params["quats"],
-            scales=torch.exp(self.params["scales"]),
-            opacities=torch.sigmoid(self.params["opacities"]),
-            colors=self.params["colors"],
-            viewmats=viewmats,
-            Ks=Ks,
-            width=W, height=H,
-            sh_degree=3,
-            packed=True,
-            near_plane=0.01, far_plane=1000.0,
-            render_mode=render_mode,
-            backgrounds=backgrounds,
-        )
-
-        # Pre-backward hook for densification statistics
-        strategy.step_pre_backward(self.params, self._optimizers, strategy_state, step, meta)
-
-        result = {
-            "image": render_colors[0, :, :, :3],
-            "alpha": render_alphas[0],
-            "meta": meta,
-        }
-        if render_mode == "RGB+D":
-            result["depth"] = render_colors[0, :, :, 3:4]
-        return result
-
     def render_for_loss(self, w2c: torch.Tensor, K: torch.Tensor, H: int, W: int,
                          bg_color: torch.Tensor | None = None,
                          render_mode: str = "RGB+D") -> dict:
-        """Render with gradients but WITHOUT densification hooks (novel views).
-
-        Gradients flow through for loss computation, but do NOT influence
-        adaptive density control. Use this for novel views with pseudo GT
-        to prevent hallucinated content from driving Gaussian splitting/cloning.
-        """
+        """Render with gradients flowing for loss computation."""
         viewmats = w2c.unsqueeze(0).to(self.device)
         Ks = K.unsqueeze(0).to(self.device)
         backgrounds = bg_color.unsqueeze(0) if bg_color is not None else None
@@ -196,26 +146,6 @@ class GaussianModel:
         }
         return self._optimizers
 
-    def setup_strategy(self, cfg: RI3DConfig, scene_scale: float = 1.0):
-        """Setup densification strategy."""
-        self._strategy = DefaultStrategy(
-            refine_start_iter=cfg.densify_start,
-            refine_stop_iter=cfg.densify_stop,
-            refine_every=cfg.densify_interval,
-            grow_grad2d=cfg.densify_grad_threshold,
-            reset_every=cfg.densify_reset_every,
-            verbose=True,
-        )
-        self._strategy.check_sanity(self.params, self._optimizers)
-        self._strategy_state = self._strategy.initialize_state(scene_scale=scene_scale)
-        return self._strategy, self._strategy_state
-
-    def step_post_backward(self, step: int, meta: dict):
-        """Post-backward densification step."""
-        self._strategy.step_post_backward(
-            self.params, self._optimizers, self._strategy_state, step, meta, packed=True
-        )
-
     def extend_with_gaussians(self, new_gaussians: dict, cfg: 'RI3DConfig'):
         """Add new Gaussians while preserving optimizer state for existing ones.
 
@@ -224,7 +154,6 @@ class GaussianModel:
           2. Extends parameters by concatenating old + new
           3. Creates new optimizers pointing to the new Parameters
           4. Restores saved Adam state, padded with zeros for new elements
-          5. Extends strategy state tensors (grad2d, count) with zeros
         """
         device = self.device
         n_new = new_gaussians["means"].shape[0]
@@ -263,14 +192,6 @@ class GaussianModel:
                     'exp_avg_sq': torch.cat([ss['exp_avg_sq'],
                                              torch.zeros(pad_shape, device=device)], dim=0),
                 }
-
-        # --- Extend strategy state tensors ---
-        if hasattr(self, '_strategy_state') and self._strategy_state is not None:
-            for state_key in ('grad2d', 'count', 'radii'):
-                t = self._strategy_state.get(state_key)
-                if t is not None:
-                    pad = torch.zeros(n_new, device=t.device, dtype=t.dtype)
-                    self._strategy_state[state_key] = torch.cat([t, pad], dim=0)
 
     def optimizer_step(self):
         for opt in self._optimizers.values():

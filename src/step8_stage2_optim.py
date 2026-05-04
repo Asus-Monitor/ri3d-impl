@@ -45,7 +45,7 @@ from step6_stage1_optim import (
 from utils import (
     estimate_mono_depth, clear_mono_depth_cache,
     prepare_tensor_for_pipeline,
-    compute_scene_scale, load_scene_data,
+    load_scene_data,
     compute_camera_weights,
     archive_dir,
 )
@@ -275,10 +275,6 @@ def run_stage2(cfg: RI3DConfig):
     model = GaussianModel(stage1_ckpt["gaussians"], device)
     model.setup_optimizers(cfg)
 
-    scene_scale = compute_scene_scale(poses)
-    print(f"  Scene scale: {scene_scale:.4f}")
-    strategy, strategy_state = model.setup_strategy(cfg, scene_scale=scene_scale)
-
     ssim_fn = SSIMLoss().to(device)
     lpips_fn = LPIPSLoss(device)
 
@@ -400,7 +396,6 @@ def run_stage2(cfg: RI3DConfig):
                         if batched_new_gs is not None:
                             n_before = model.n_gaussians
                             model.extend_with_gaussians(batched_new_gs, cfg)
-                            strategy_state = model._strategy_state
                             print(f"    +{model.n_gaussians - n_before} Gaussians "
                                   f"({len(inpaint_views)} views, total: {model.n_gaussians})")
                 else:
@@ -462,15 +457,13 @@ def run_stage2(cfg: RI3DConfig):
         use_lpips = (step % 10 == 0)
         lpips_fn_or_none = lpips_fn if use_lpips else None
 
-        result_ref = model.render_for_optim(w2c_ref, K_ref, H, W,
-                                             strategy, strategy_state, step)
+        result_ref = model.render_for_loss(w2c_ref, K_ref, H, W)
         ref_loss = reconstruction_loss(result_ref["image"], gt_images[ref_idx],
                                         ssim_fn, lpips_fn_or_none, cfg)
         d_corr = depth_correlation_loss(result_ref["depth"], mono_depths[ref_idx])
         ref_loss = ref_loss + cfg.loss_depth_corr_weight * d_corr
 
         ref_loss.backward()
-        model.step_post_backward(step, result_ref["meta"])
         # GPU-side accumulator; sync once at end of step (was N+1 per step).
         step_loss_gpu = ref_loss.detach()
 

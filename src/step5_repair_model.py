@@ -30,7 +30,7 @@ from gaussian_trainer import GaussianModel
 
 def generate_leave_one_out_data(cfg: RI3DConfig):
     """Generate corrupted/clean image pairs for a single scene using leave-one-out."""
-    from gsplat import rasterization, DefaultStrategy
+    from gsplat import rasterization
 
     out_dir = cfg.scene_output_dir()
     data_dir = out_dir / "repair_training_data"
@@ -98,9 +98,8 @@ def generate_leave_one_out_data(cfg: RI3DConfig):
     blob_steps_set = set(blob_steps)
     blob_max_iter = max(blob_steps) + 1
     # Snapshots in the main LOO loop resume just after the 35-iter left-out
-    # warmup (see training loop): by then Gaussians have begun densifying into
-    # the novel region (see densify_stop extension below) but are still
-    # floater-heavy.
+    # warmup (see training loop): by then opacity gradients have flowed into
+    # the novel region but the render is still floater-heavy.
     heavy_start = _re_add + 40      # earliest: just after 35-iter warmup completes
     heavy_end = _re_add + 1000      # end of "heavy" window (fast convergence phase)
     light_start = heavy_end + 200
@@ -125,9 +124,6 @@ def generate_leave_one_out_data(cfg: RI3DConfig):
     for c in per_view_counts:
         per_view_offsets.append(per_view_offsets[-1] + c)
 
-    from utils import compute_scene_scale
-    loo_scene_scale = compute_scene_scale(poses)
-
     for left_out_idx in range(n_images):
         name = Path(image_paths[left_out_idx]).stem
         print(f"\nLeave-one-out: excluding view {left_out_idx} ({name})")
@@ -147,19 +143,14 @@ def generate_leave_one_out_data(cfg: RI3DConfig):
         # — the distribution Stage 1's first refresh sees.
         blob_model = GaussianModel(gaussians_init, device)
         blob_model.setup_optimizers(cfg)
-        blob_strategy, blob_strategy_state = blob_model.setup_strategy(
-            cfg, scene_scale=loo_scene_scale
-        )
         for step in tqdm(range(blob_max_iter), desc=f"  Blob {left_out_idx}"):
             idx = train_indices[step % len(train_indices)]
-            result = blob_model.render_for_optim(
+            result = blob_model.render_for_loss(
                 w2c_all[idx], loo_K_all[idx], loo_H, loo_W,
-                blob_strategy, blob_strategy_state, step,
                 render_mode="RGB",
             )
             loss = F.l1_loss(result["image"], gt_gpu_loo[idx])
             loss.backward()
-            blob_model.step_post_backward(step, result["meta"])
             blob_model.optimizer_step()
 
             if step in blob_steps_set:
@@ -181,17 +172,9 @@ def generate_leave_one_out_data(cfg: RI3DConfig):
         }
         model = GaussianModel(loo_gaussians, device)
         model.setup_optimizers(cfg)
-        # Extend densification past the re-add boundary so new Gaussians can
-        # form in the left-out view's novel regions during early post-re-add
-        # iters. Without this, densify is off by step 6000 and those regions
-        # render as black for hundreds of iters. Restored after strategy setup.
-        _orig_densify_stop = cfg.densify_stop
-        cfg.densify_stop = max(cfg.densify_stop, cfg.loo_initial_iters + 800)
-        strategy, strategy_state = model.setup_strategy(cfg, scene_scale=loo_scene_scale)
-        cfg.densify_stop = _orig_densify_stop
 
         # Force the first _loo_warmup_iters post-re-add iters to train on
-        # the left-out view itself, so new Gaussians densify into its novel
+        # the left-out view itself, so opacity gradients flow into its novel
         # regions before any snapshot is taken.
         _loo_warmup_iters = 35
 
@@ -204,16 +187,12 @@ def generate_leave_one_out_data(cfg: RI3DConfig):
             else:
                 idx = all_indices[step % n_images]
 
-            
-            
-            result = model.render_for_optim(
+            result = model.render_for_loss(
                 w2c_all[idx], loo_K_all[idx], loo_H, loo_W,
-                strategy, strategy_state, step,
                 render_mode="RGB",
             )
             loss = F.l1_loss(result["image"], gt_gpu_loo[idx])
             loss.backward()
-            model.step_post_backward(step, result["meta"])
             model.optimizer_step()
 
             
@@ -225,6 +204,41 @@ def generate_leave_one_out_data(cfg: RI3DConfig):
                     all_pairs.append((corrupted, clean_cpu))
                     phase = "loo_heavy" if step <= heavy_end else "loo_light"
                     all_tags.append(f"{phase}/{left_out_idx}@{step}")
+
+        # === Polish phase: subtle-corruption pairs ===
+        # Continue training on ALL N views (held-out included from step 0 of
+        # this phase) to push the held-out view past convergence. Snapshots
+        # taken in this regime have very mild corruption — the held-out's
+        # render at its own pose is close to GT but with subtle drift/blur.
+        # These are the missing "near-clean → identity" pairs that teach the
+        # model to do nothing when the input is already close to clean.
+        if cfg.loo_polish_iters > 0 and cfg.loo_polish_n_snapshots > 0:
+            polish_start = cfg.loo_total_iters
+            polish_end = cfg.loo_total_iters + cfg.loo_polish_iters
+            polish_steps = np.linspace(
+                polish_start, polish_end, cfg.loo_polish_n_snapshots,
+                endpoint=False,
+            ).astype(int).tolist()
+            polish_set = set(polish_steps)
+            polish_max = max(polish_steps) + 1
+
+            for step in tqdm(range(polish_start, polish_max),
+                              desc=f"  Polish {left_out_idx}"):
+                idx = all_indices[step % n_images]
+                result = model.render_for_loss(
+                    w2c_all[idx], loo_K_all[idx], loo_H, loo_W,
+                    render_mode="RGB",
+                )
+                loss = F.l1_loss(result["image"], gt_gpu_loo[idx])
+                loss.backward()
+                model.optimizer_step()
+
+                if step in polish_set:
+                    with torch.no_grad():
+                        r = model.render(w2c_lo, K_lo, H, W)
+                        corrupted = r["image"].clamp(0, 1).cpu()
+                        all_pairs.append((corrupted, clean_cpu))
+                        all_tags.append(f"loo_polish/{left_out_idx}@{step}")
 
         del model
         torch.cuda.empty_cache()
@@ -240,7 +254,7 @@ def generate_leave_one_out_data(cfg: RI3DConfig):
         cfg, all_pairs, all_tags, gaussians_init,
         w2c_all, K_all, loo_K_all,
         gt_images_render, gt_gpu_loo,
-        per_view_offsets, loo_scene_scale,
+        per_view_offsets,
         loo_H, loo_W, H, W,
     )
     print(f"  L2O trail pairs: +{len(all_pairs) - n_before}")
@@ -256,7 +270,7 @@ def generate_l2o_trail_pairs(cfg: RI3DConfig, all_pairs: list, all_tags: list,
                                gaussians_init: dict,
                                w2c_all, K_all, loo_K_all,
                                gt_images_render: list, gt_gpu_loo: list,
-                               per_view_offsets: list, scene_scale: float,
+                               per_view_offsets: list,
                                loo_H: int, loo_W: int, H: int, W: int):
     """Leave-two-out trail pairs: trained view-i splats composited over a
     frozen per-pixel background of the OTHER source views.
@@ -321,17 +335,14 @@ def generate_l2o_trail_pairs(cfg: RI3DConfig, all_pairs: list, all_tags: list,
         single_init = {k: v[lo_start:lo_end] for k, v in gaussians_init.items()}
         model = GaussianModel(single_init, device)
         model.setup_optimizers(cfg)
-        strategy, strategy_state = model.setup_strategy(cfg, scene_scale=scene_scale)
 
         for step in tqdm(range(max_step), desc=f"  L2O view {i}"):
-            result = model.render_for_optim(
+            result = model.render_for_loss(
                 w2c_all[i], loo_K_all[i], loo_H, loo_W,
-                strategy, strategy_state, step,
                 render_mode="RGB",
             )
             loss = F.l1_loss(result["image"], gt_gpu_loo[i])
             loss.backward()
-            model.step_post_backward(step, result["meta"])
             model.optimizer_step()
 
             if step not in snapshot_set:
@@ -806,13 +817,20 @@ def test_repair_model(cfg: RI3DConfig):
 
 
 def _pairs_are_stale(cfg: RI3DConfig) -> bool:
-    """True iff training_pairs.pt is missing or contains tags from an older
-    pipeline version that produced obsolete pair distributions:
+    """True iff training_pairs.pt is missing or doesn't match the current
+    pipeline's expected tag distribution.
+
+    Obsolete tag prefixes (force regeneration):
       - 'novel_target/' (pre-L2O: needed extra dataset images)
       - 'l2o_trail/'    (first L2O pass: black backgrounds + pose
                          misalignment from single-view supervision drift;
                          superseded by 'l2o_bg_trail/' which composites a
                          frozen per-pixel background of the other source views)
+
+    Missing-required-prefix (force regeneration):
+      - 'loo_polish/'   subtle-corruption pairs from extended LOO training;
+                         pre-polish pair pools skew heavy and produce a repair
+                         model that over-corrects near-clean inputs.
     """
     data_dir = cfg.scene_output_dir() / "repair_training_data"
     pairs = data_dir / "training_pairs.pt"
@@ -825,6 +843,9 @@ def _pairs_are_stale(cfg: RI3DConfig) -> bool:
     obsolete = ("novel_target/", "l2o_trail/")
     if any(isinstance(t, str) and t.startswith(obsolete) for t in tags):
         return True
+    if cfg.loo_polish_iters > 0 and cfg.loo_polish_n_snapshots > 0:
+        if not any(isinstance(t, str) and t.startswith("loo_polish/") for t in tags):
+            return True
     return False
 
 
