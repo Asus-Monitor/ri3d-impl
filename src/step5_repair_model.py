@@ -117,11 +117,10 @@ def generate_leave_one_out_data(cfg: RI3DConfig):
     
     
     
-    per_view_counts = []
-    for i in range(n_images):
-        fd = torch.load(out_dir / "fused_depths" / f"fused_depth_{i:03d}.pt", weights_only=True)
-        valid_count = ((fd > 0.01) & torch.isfinite(fd)).sum().item()
-        per_view_counts.append(valid_count)
+    # Per-view splat counts come from step4 (saved alongside init), since
+    # init now happens at render res, not native depth res — recomputing from
+    # native fused_depth would give wrong slice boundaries.
+    per_view_counts = gaussians_init["per_view_counts"].tolist()
     per_view_offsets = [0]
     for c in per_view_counts:
         per_view_offsets.append(per_view_offsets[-1] + c)
@@ -858,6 +857,12 @@ def _pairs_are_stale(cfg: RI3DConfig) -> bool:
         sample = torch.load(pairs, weights_only=False)[0][0]
         if tuple(sample.shape[:2]) != (H_target, W_target):
             return True
+    # Init-density change: if init_gaussians.pt was regenerated after the
+    # cached pairs, splat count differs and snapshot content is different
+    # even at the same render res.
+    init_path = cfg.scene_output_dir() / "init_gaussians.pt"
+    if init_path.exists() and init_path.stat().st_mtime > pairs.stat().st_mtime:
+        return True
     return False
 
 

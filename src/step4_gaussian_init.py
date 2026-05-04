@@ -19,8 +19,11 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
+import torch.nn.functional as F
+
 from config import RI3DConfig
 from gaussian_trainer import rgb_to_sh_coefs
+from utils import compute_render_hw, scale_intrinsics
 
 
 def unproject_depth(depth: torch.Tensor, K: torch.Tensor, c2w: torch.Tensor) -> torch.Tensor:
@@ -271,20 +274,31 @@ def init_gaussians(cfg: RI3DConfig):
     all_means = []
     all_colors = []
     all_scales = []
+    per_view_counts = []  # for step5 L2O slicing — depends on render-res init
 
     for i in range(n_images):
         name = Path(image_paths[i]).stem
         print(f"  Unprojecting view {i} ({name})...")
 
-        # Load fused depth
-        fused_depth = torch.load(out_dir / "fused_depths" / f"fused_depth_{i:03d}.pt",
-                                  weights_only=True).float()
-        H, W = fused_depth.shape
-        K = intrinsics[i].float()
+        # Load fused depth at native (DUSt3R) res, then upsample to render res.
+        # Paper §4.1: "we assign one Gaussian to each pixel of every input image"
+        # — input image at evaluation time is at render res (paper §4.2: 512
+        # short-side). DUSt3R caps depth at 336×512, so we upsample fused_depth
+        # to render res before per-pixel init. Without this, the splat grid is
+        # ~2.3× sparser than the renderer samples → visible blur.
+        fused_native = torch.load(out_dir / "fused_depths" / f"fused_depth_{i:03d}.pt",
+                                    weights_only=True).float()
+        H_native, W_native = fused_native.shape
+        H, W = compute_render_hw((H_native, W_native), cfg.render_short_side)
+        fused_depth = F.interpolate(
+            fused_native.unsqueeze(0).unsqueeze(0), size=(H, W),
+            mode="bilinear", align_corners=False,
+        ).squeeze()
+        K = scale_intrinsics(intrinsics[i].float(), H_native, W_native, H, W)
         c2w = poses[i].float()
         fx = K[0, 0].item()
 
-        # Load image and resize to depth resolution
+        # Load image at render res (LANCZOS from full-res JPG).
         img = Image.open(image_paths[i]).convert("RGB")
         img_np = np.array(img.resize((W, H), Image.LANCZOS)).astype(np.float32) / 255.0
         img_tensor = torch.from_numpy(img_np)  # (H, W, 3)
@@ -302,17 +316,21 @@ def init_gaussians(cfg: RI3DConfig):
 
         if pts.shape[0] == 0:
             print(f"    WARNING: No valid depths for view {i}, skipping")
+            per_view_counts.append(0)
             continue
 
-        # Compute isometric scale: 1.4 * pixel_size
+        # Compute isometric scale: 1.4 * pixel_size (at render res, since K
+        # was scaled — fx is now ~1.5× larger so pixel_size is correspondingly
+        # smaller, matching the denser splat grid).
         pixel_sizes = depths_valid / fx * cfg.gaussian_scale_factor
         scales = pixel_sizes.unsqueeze(-1).expand(-1, 3)  # (N, 3)
 
         all_means.append(pts)
         all_colors.append(colors)
         all_scales.append(scales)
+        per_view_counts.append(int(pts.shape[0]))
 
-        print(f"    {pts.shape[0]} valid Gaussians, depth range "
+        print(f"    {pts.shape[0]} valid Gaussians @ {H}x{W}, depth range "
               f"[{depths_valid.min():.2f}, {depths_valid.max():.2f}]")
 
     # Concatenate all
@@ -345,6 +363,7 @@ def init_gaussians(cfg: RI3DConfig):
         "quats": quats,
         "opacities": torch.logit(opacities.clamp(1e-4, 1 - 1e-4)),  # logit-space
         "colors": sh_coefs,  # (N, 16, 3) SH coefficients, not raw RGB
+        "per_view_counts": torch.tensor(per_view_counts, dtype=torch.long),
     }
 
     # Save
