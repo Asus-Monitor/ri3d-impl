@@ -44,7 +44,6 @@ from step6_stage1_optim import (
 )
 from utils import (
     estimate_mono_depth, clear_mono_depth_cache,
-    prepare_tensor_for_pipeline,
     load_scene_data,
     compute_camera_weights,
     archive_dir,
@@ -97,34 +96,24 @@ def inpaint_missing_regions(pipe, rendered_image: torch.Tensor,
     if missing.sum() < 100:
         return rendered_image.clone()
 
-    # Resize image + mask on GPU. Mask is nearest-neighbour to preserve binary
-    # structure; image bilinear matches diffusers' VaeImageProcessor behavior.
-    img_chw = rendered_image.clamp(0, 1).permute(2, 0, 1)
-    img_resized = prepare_tensor_for_pipeline(img_chw)
-    pipe_h, pipe_w = img_resized.shape[1], img_resized.shape[2]
-    img_b = img_resized.unsqueeze(0).to(cfg.dtype)
-    mask_b = F.interpolate(
-        missing.unsqueeze(0).unsqueeze(0).float(), size=(pipe_h, pipe_w), mode="nearest",
-    ).to(cfg.dtype)
+    img_b = rendered_image.clamp(0, 1).permute(2, 0, 1).unsqueeze(0).to(cfg.dtype)
+    mask_b = missing.unsqueeze(0).unsqueeze(0).to(cfg.dtype)
 
     with torch.no_grad():
         result = pipe(
             prompt="",
             image=img_b,
             mask_image=mask_b,
-            height=pipe_h,
-            width=pipe_w,
+            height=H,
+            width=W,
             strength=cfg.inpainting_strength,
             num_inference_steps=cfg.inpainting_inference_steps,
             guidance_scale=cfg.inpainting_guidance_scale,
             output_type="pt",
-        ).images  # (1, 3, pipe_h, pipe_w) on GPU
+        ).images
 
-    inpainted_chw = F.interpolate(result.float(), size=(H, W),
-                                   mode="bilinear", align_corners=False).squeeze(0)
-    inpainted = inpainted_chw.permute(1, 2, 0).to(device)
+    inpainted = result.float().squeeze(0).permute(1, 2, 0).to(device)
 
-    # Composite: keep rendered pixels outside the hole, use inpainted inside.
     missing_3ch = missing.unsqueeze(-1)
     return rendered_image * (1 - missing_3ch) + inpainted * missing_3ch
 

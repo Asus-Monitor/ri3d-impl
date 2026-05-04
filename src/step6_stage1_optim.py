@@ -27,7 +27,6 @@ import random
 from pathlib import Path
 import numpy as np
 import torch
-import torch.nn.functional as F
 from PIL import Image
 from tqdm import tqdm
 import matplotlib
@@ -41,7 +40,6 @@ from gaussian_trainer import (
 )
 from step4_gaussian_init import generate_elliptical_cameras, compute_scene_center
 from utils import (
-    prepare_tensor_for_pipeline,
     load_scene_data,
     compute_camera_weights, estimate_mono_depth,
     archive_dir,
@@ -110,20 +108,16 @@ def repair_image(pipe, image_tensor: torch.Tensor, cfg: RI3DConfig,
     Returns:
         repaired: (H, W, 3) float tensor in [0, 1]
     """
-    H, W = image_tensor.shape[:2]
     device = image_tensor.device
 
-    # (H, W, 3) → (1, 3, pipe_h, pipe_w), all on GPU.
-    img_chw = image_tensor.clamp(0, 1).permute(2, 0, 1)
-    img_resized = prepare_tensor_for_pipeline(img_chw)
-    img_b = img_resized.unsqueeze(0).to(cfg.dtype)
+    img_b = image_tensor.clamp(0, 1).permute(2, 0, 1).unsqueeze(0).to(cfg.dtype)
 
     generator = torch.Generator(device=cfg.device).manual_seed(42)
     strength = strength_override if strength_override is not None else cfg.repair_strength
     eta_val = eta if eta is not None else cfg.repair_eta
 
     # CFG=1.0 (GaussianObject convention) — negative prompt would be ignored.
-    # output_type="pt" → (1, 3, pipe_h, pipe_w) GPU tensor; no PIL round-trip.
+    # output_type="pt" → (1, 3, H, W) GPU tensor; no PIL round-trip.
     with torch.no_grad():
         result = pipe(
             prompt=cfg.repair_positive_prompt,
@@ -136,13 +130,9 @@ def repair_image(pipe, image_tensor: torch.Tensor, cfg: RI3DConfig,
             eta=eta_val,
             generator=generator,
             output_type="pt",
-        ).images  # (1, 3, pipe_h, pipe_w)
+        ).images
 
-    # Upsample back to render resolution on GPU. Bilinear matches LANCZOS on
-    # diffusion-output smoothness — perceptually equivalent for repair output.
-    out_chw = F.interpolate(result.float(), size=(H, W),
-                             mode="bilinear", align_corners=False).squeeze(0)
-    return out_chw.permute(1, 2, 0).to(device)
+    return result.float().squeeze(0).permute(1, 2, 0).to(device)
 
 
 def compute_camera_distance_weight(novel_c2w: torch.Tensor,

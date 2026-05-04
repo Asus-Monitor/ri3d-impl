@@ -74,17 +74,9 @@ def prepare_for_pipeline(image: Image.Image, target_short_side: int = 512) -> tu
     """
     W_orig, H_orig = image.size
     pipe_h, pipe_w = _diffusion_target_size(H_orig, W_orig, target_short_side)
+    if (H_orig, W_orig) == (pipe_h, pipe_w):
+        return image, pipe_h, pipe_w
     return image.resize((pipe_w, pipe_h), Image.LANCZOS), pipe_h, pipe_w
-
-
-def prepare_tensor_for_pipeline(img_chw: torch.Tensor, target_short_side: int = 512) -> torch.Tensor:
-    """Resize a (C, H, W) tensor for diffusion pipeline input. Multiples of 8."""
-    _, H, W = img_chw.shape
-    pipe_h, pipe_w = _diffusion_target_size(H, W, target_short_side)
-    return F.interpolate(
-        img_chw.unsqueeze(0), size=(pipe_h, pipe_w),
-        mode="bilinear", align_corners=False,
-    ).squeeze(0)
 
 
 def estimate_mono_depth(image_tensor: torch.Tensor, cfg: RI3DConfig) -> torch.Tensor:
