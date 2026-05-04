@@ -42,7 +42,7 @@ from step4_gaussian_init import generate_elliptical_cameras, compute_scene_cente
 from utils import (
     load_scene_data,
     compute_camera_weights, estimate_mono_depth,
-    archive_dir,
+    archive_dir, batch_size_for,
 )
 
 
@@ -133,6 +133,72 @@ def repair_image(pipe, image_tensor: torch.Tensor, cfg: RI3DConfig,
         ).images
 
     return result.float().squeeze(0).permute(1, 2, 0).to(device)
+
+
+def repair_images_batched(pipe, image_tensors: list[torch.Tensor], cfg: RI3DConfig,
+                           strength_override: float | None = None,
+                           eta: float | None = None) -> list[torch.Tensor]:
+    """Run the repair pipeline on multiple views in one batched diffusion pass.
+
+    On large-VRAM cards this collapses N=8-10 serial pipeline calls per refresh
+    into a single forward, which is the dominant cost in stage1/2 refresh ticks.
+    On 8 GiB cards (tier "s") this falls back to per-image calls so the
+    diffusion forward never exceeds the memory budget.
+
+    Inputs are stacked in [batch, 3, H, W] order matching `image_tensors`.
+    Output preserves order. All inputs must share H/W (true for refresh: every
+    novel view renders at the same K_avg / H / W).
+
+    Seed handling matches `repair_image`: a single 42-seeded generator is used,
+    so the per-element noise differs from what serial calls would produce. This
+    deviates from the deterministic per-view sample of the unbatched path; the
+    output is still a valid sample from the same conditional distribution.
+    """
+    if len(image_tensors) == 0:
+        return []
+
+    # Tier "s" (8 GiB) → diffusion_inference=1; preserve original sequential path.
+    chunk = batch_size_for("diffusion_inference", cfg.device)
+    if chunk <= 1:
+        return [
+            repair_image(pipe, img, cfg, strength_override=strength_override, eta=eta)
+            for img in image_tensors
+        ]
+
+    device = image_tensors[0].device
+    strength = strength_override if strength_override is not None else cfg.repair_strength
+    eta_val = eta if eta is not None else cfg.repair_eta
+
+    # One generator for the whole call. Re-seeding per chunk would make the
+    # first view of each chunk see identical noise to view 0 of chunk 0,
+    # spuriously correlating views across chunk boundaries.
+    generator = torch.Generator(device=cfg.device).manual_seed(42)
+
+    out: list[torch.Tensor] = []
+    for start in range(0, len(image_tensors), chunk):
+        batch = image_tensors[start:start + chunk]
+        bs = len(batch)
+        img_b = torch.stack([
+            t.clamp(0, 1).permute(2, 0, 1) for t in batch
+        ]).to(cfg.dtype)
+
+        with torch.no_grad():
+            result = pipe(
+                prompt=[cfg.repair_positive_prompt] * bs,
+                image=img_b,
+                control_image=img_b,
+                strength=strength,
+                num_inference_steps=cfg.repair_inference_steps,
+                guidance_scale=cfg.repair_guidance_scale,
+                controlnet_conditioning_scale=cfg.repair_controlnet_scale,
+                eta=eta_val,
+                generator=generator,
+                output_type="pt",
+            ).images  # (bs, 3, H, W)
+
+        for k in range(bs):
+            out.append(result[k].float().permute(1, 2, 0).to(device))
+    return out
 
 
 def compute_camera_distance_weight(novel_c2w: torch.Tensor,
@@ -249,13 +315,23 @@ def run_stage1(cfg: RI3DConfig):
             print(f"\n  Refresh at step {step} (strength={cur_strength:.3f}, ema_alpha={ema_alpha:.2f})...")
             coverage_sum = 0.0
             with torch.no_grad():
+                # Render all novel views first, then run the diffusion repair as
+                # one batched call (or fall back to a per-view loop on 8 GiB).
+                # Refresh only needs image + alpha; depth comes from
+                # mono-depth of the repaired image (paper §4.3).
+                rendered = [
+                    model.render(novel_w2c[j], K_avg, H, W, return_depth=False)
+                    for j in range(n_nov)
+                ]
+                rendered_imgs = [r["image"] for r in rendered]
+                repaired_list = repair_images_batched(
+                    repair_pipe, rendered_imgs, cfg,
+                    strength_override=cur_strength,
+                )
+
                 for j in range(n_nov):
-                    # Refresh only needs image + alpha; depth comes from
-                    # mono-depth of the repaired image (paper §4.3).
-                    r = model.render(novel_w2c[j], K_avg, H, W, return_depth=False)
-                    repaired = repair_image(repair_pipe, r["image"], cfg,
-                                            strength_override=cur_strength)
-                    repaired = repaired.clamp(0, 1)
+                    r = rendered[j]
+                    repaired = repaired_list[j].clamp(0, 1)
                     if pseudo_gt[j] is None:
                         pseudo_gt[j] = repaired.detach()
                     else:
