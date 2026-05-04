@@ -1,21 +1,20 @@
 """RI3D Full Pipeline Runner.
 
 Workflow:
-  1. Prep all scenes (steps 1-4 per scene):
-       python run_pipeline.py --prep
-
-  2. Train per-scene models. The three stages compose:
+  1. Stage flags compose. Order is fixed: prep → loo → repair → inpaint.
+       --prep           Steps 1-4 (DUSt3R, depth, fusion, init)
        --train_loo      LOO image-pair generation (step 5 data)
        --train_repair   Repair ControlNet fine-tune (step 5 train; needs LOO pairs)
        --train_inpaint  Inpainting UNet fine-tune (step 7)
-       --train          shorthand for all three
+       --train          shorthand for all three train stages
      Across multiple scenes, each stage runs scene-by-scene with the heavy
-     diffusion components loaded once per stage (no model reloads).
-       python run_pipeline.py --train                       # all scenes, all stages
-       python run_pipeline.py --train_repair --scene X      # one scene, repair only
-       python run_pipeline.py --train_loo --train_inpaint   # all scenes, two stages
+     models loaded once per stage (no per-scene reloads).
+       python run_pipeline.py --prep                              # all scenes
+       python run_pipeline.py --prep --train                      # full prep + train, all scenes
+       python run_pipeline.py --train_repair --scene X            # one scene, repair only
+       python run_pipeline.py --train_loo --train_inpaint         # all scenes, two stages
 
-  3. Optimize a specific scene (steps 6+8):
+  2. Optimize a specific scene (steps 6+8):
        python run_pipeline.py --scene dataset/garden --optimize
 
   OR run everything for a single scene (uses all scenes for model training):
@@ -165,20 +164,31 @@ def run_prep_all_scenes(cfg: RI3DConfig):
         print("Step 4: all scenes already done.")
 
 
-def run_train(cfg: RI3DConfig, *, do_loo: bool, do_repair: bool, do_inpaint: bool,
-              single_scene: bool = False):
-    """Run requested training stages for one or all scenes.
+def run_stages(cfg: RI3DConfig, *, do_prep: bool = False, do_loo: bool = False,
+               do_repair: bool = False, do_inpaint: bool = False,
+               single_scene: bool = False):
+    """Run requested pipeline stages in dependency order.
 
-    Stages run in dependency order (loo → repair → inpaint). Across multiple
-    scenes, each stage iterates scene-by-scene with the heavy diffusion
-    components loaded once per stage — no per-scene model reloads.
+    Stages: prep (1-4) → loo → repair → inpaint. Across multiple scenes,
+    each stage iterates scene-by-scene with the heavy components loaded
+    once per stage — no per-scene model reloads.
 
     Stages that haven't been requested are simply skipped; whatever is on
     disk for the unrequested stages stays untouched. Stages that ARE
-    requested always run for every ready scene (no auto-skip / no
+    requested always run for every applicable scene (no auto-skip / no
     staleness detection — invoke explicitly).
     """
     import torch
+
+    # --- Prep (steps 1-4): builds the inputs train stages need ---
+    if do_prep:
+        if single_scene:
+            run_prep_scene(cfg)
+        else:
+            run_prep_all_scenes(cfg)
+
+    if not (do_loo or do_repair or do_inpaint):
+        return
 
     if single_scene:
         scene_cfgs = [cfg]
@@ -359,11 +369,13 @@ def main():
 
     args = parser.parse_args()
 
-    # --train is shorthand for all three sub-stages.
+    # --train is shorthand for all three train sub-stages. --prep composes
+    # with them: e.g. --prep --train_loo runs prep → loo for every scene.
+    do_prep = args.prep
     do_loo = args.train_loo or args.train
     do_repair = args.train_repair or args.train
     do_inpaint = args.train_inpaint or args.train
-    train_requested = do_loo or do_repair or do_inpaint
+    stages_requested = do_prep or do_loo or do_repair or do_inpaint
 
     # Validate: comma-separated filenames only with --scene
     is_filename_list = not args.n_views.isdigit()
@@ -409,18 +421,11 @@ def main():
         run_single_step(args.step, cfg)
         return
 
-    # Prep mode: steps 1-4
-    if args.prep:
-        if args.scene is not None:
-            run_prep_scene(cfg)
-        else:
-            run_prep_all_scenes(cfg)
-        return
-
-    # Train mode: any combination of --train_loo / --train_repair / --train_inpaint
-    if train_requested:
-        run_train(cfg, do_loo=do_loo, do_repair=do_repair, do_inpaint=do_inpaint,
-                  single_scene=args.scene is not None)
+    # Stage mode: any combination of --prep / --train_loo / --train_repair /
+    # --train_inpaint (or --train as shorthand for all three train stages)
+    if stages_requested:
+        run_stages(cfg, do_prep=do_prep, do_loo=do_loo, do_repair=do_repair,
+                   do_inpaint=do_inpaint, single_scene=args.scene is not None)
         return
 
     # Optimize mode: steps 6+8 for one scene
@@ -434,9 +439,8 @@ def main():
     if args.scene is None:
         parser.error("Provide --scene, or use --prep / --train[_loo|_repair|_inpaint] / --optimize")
 
-    # Full pipeline
-    run_prep_all_scenes(cfg)
-    run_train(cfg, do_loo=True, do_repair=True, do_inpaint=True)
+    # Full pipeline: prep + train across all scenes, then optimize the named scene
+    run_stages(cfg, do_prep=True, do_loo=True, do_repair=True, do_inpaint=True)
     run_optimize_scene(cfg)
 
     ckpt = cfg.scene_output_dir() / "checkpoints" / "final_checkpoint.pt"

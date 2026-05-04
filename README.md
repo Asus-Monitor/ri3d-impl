@@ -49,6 +49,7 @@ Note: you can omit `--scene` and it will run steps across all scenes it finds (i
 `--train` runs all three training stages (LOO data, repair model, inpainting model). If you want to run only some of them, use the granular flags — they compose:
 
 ```bash
+python src/run_pipeline.py --prep --scene dataset/your-scene      # LOO pairs only
 python src/run_pipeline.py --train_loo --scene dataset/your-scene      # LOO pairs only
 python src/run_pipeline.py --train_repair --scene dataset/your-scene   # repair model only (needs LOO pairs)
 python src/run_pipeline.py --train_inpaint --scene dataset/your-scene  # inpainting model only
