@@ -136,13 +136,17 @@ class GaussianModel:
         return result
 
     def setup_optimizers(self, cfg: RI3DConfig) -> dict:
-        """Create per-parameter optimizers."""
+        """Create per-parameter optimizers.
+
+        fused=True: single CUDA kernel per Adam step instead of one per param
+        group; meaningful with our 5 small param groups in a tight LOO loop.
+        """
         self._optimizers = {
-            "means":     torch.optim.Adam([self.params["means"]], lr=cfg.stage1_lr_position),
-            "scales":    torch.optim.Adam([self.params["scales"]], lr=cfg.stage1_lr_scaling),
-            "quats":     torch.optim.Adam([self.params["quats"]], lr=cfg.stage1_lr_rotation),
-            "opacities": torch.optim.Adam([self.params["opacities"]], lr=cfg.stage1_lr_opacity),
-            "colors":    torch.optim.Adam([self.params["colors"]], lr=cfg.stage1_lr_sh),
+            "means":     torch.optim.Adam([self.params["means"]], lr=cfg.stage1_lr_position, fused=True),
+            "scales":    torch.optim.Adam([self.params["scales"]], lr=cfg.stage1_lr_scaling, fused=True),
+            "quats":     torch.optim.Adam([self.params["quats"]], lr=cfg.stage1_lr_rotation, fused=True),
+            "opacities": torch.optim.Adam([self.params["opacities"]], lr=cfg.stage1_lr_opacity, fused=True),
+            "colors":    torch.optim.Adam([self.params["colors"]], lr=cfg.stage1_lr_sh, fused=True),
         }
         return self._optimizers
 

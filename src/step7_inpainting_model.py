@@ -161,17 +161,8 @@ def train_inpainting_model(cfg: RI3DConfig, shared_components=None):
             lat = vae.encode(img_t.unsqueeze(0) * 2 - 1).latent_dist.sample() * scale
             clean_latents_gpu.append(lat.squeeze(0))
 
-        
-        
-        n_orig = len(img_tensors_gpu)
-        for i in range(n_orig):
-            img_flip = img_tensors_gpu[i].flip(-1)
-            img_tensors_gpu.append(img_flip)
-            lat_flip = vae.encode(img_flip.unsqueeze(0) * 2 - 1).latent_dist.sample() * scale
-            clean_latents_gpu.append(lat_flip.squeeze(0))
-
     n_images = len(img_tensors_gpu)
-    print(f"  {n_orig} originals + {n_orig} flips = {n_images} effective training images")
+    print(f"  {n_images} training images")
 
     
     

@@ -48,7 +48,6 @@ class RI3DConfig:
     repair_inference_steps: int = 50  # DDIM steps per GaussianObject
     repair_guidance_scale: float = 1.0  # CFG off — trust the ControlNet (GaussianObject convention)
     repair_controlnet_scale: float = 1.0  # GaussianObject default; >1.0 over-fits to corrupted render
-    repair_hflip_augment: bool = True
     repair_snr_gamma: float = 5.0  # Min-SNR-γ weighting; ε-pred form: min(snr, γ)/snr
     repair_test_lpips_success: float = 0.10  # test PASS if LPIPS_repaired <= this
     repair_strength: float = 0.6  # default img2img denoise strength (used by test)
@@ -88,7 +87,13 @@ class RI3DConfig:
     # Leave-one-out training for repair
     loo_initial_iters: int = 6000  # iters before re-adding left-out view
     loo_total_iters: int = 10000   # total iters for leave-one-out 3DGS
-    loo_render_scale: float = 1.0     # LOO 3DGS training resolution scale (1.0 = full res)
+    # LOO 3DGS training resolution scale. Lower = faster rasterization.
+    # 0.75 is the speed/quality middle ground: ~1.7x faster training iters
+    # (rasterization is O(pixel_count)) with minor blur in the model state at
+    # snapshot time. Snapshots themselves are still rendered at full res, so
+    # the corrupted/clean pair resolution is unchanged. 0.5 is aggressive
+    # (~3x faster but pairs become noticeably softer); 1.0 matches paper.
+    loo_render_scale: float = 0.75
 
     # Polish phase: extra iters past loo_total_iters where held-out view is
     # included from step 0 of the phase. By the end the held-out has been seen
@@ -99,6 +104,13 @@ class RI3DConfig:
     # close to clean, instead of always doing big edits.
     loo_polish_iters: int = 3000
     loo_polish_n_snapshots: int = 10
+    # Down-weight polish pairs in repair training sampling. Polish pairs are
+    # subtle-corruption ("near-clean → identity") and are easier to learn
+    # than heavy/blob/L2O pairs. Weight=1.0 (uniform) cannibalizes ~19% of
+    # heavy-corruption training time, regressing the harder regime. Weight=0.4
+    # gives polish ~30% of its uniform share — enough to teach the identity
+    # lesson without starving heavy. Set to 1.0 to disable.
+    polish_sample_weight: float = 0.4
 
     # Leave-two-out (L2O) trail augmentation for repair training (step5).
     # For each source view i, train a splat model on view i ALONE from view

@@ -438,7 +438,9 @@ def train_repair_model(cfg: RI3DConfig, shared_components=None):
     dtype = cfg.dtype
 
     pairs_path = cfg.scene_output_dir() / "repair_training_data" / "training_pairs.pt"
+    tags_path = cfg.scene_output_dir() / "repair_training_data" / "training_pair_tags.pt"
     all_pairs = torch.load(pairs_path, weights_only=False)
+    all_tags = torch.load(tags_path, weights_only=False) if tags_path.exists() else [""] * len(all_pairs)
     if len(all_pairs) == 0:
         raise RuntimeError(f"No training pairs for {cfg.scene_name}. Run data generation first.")
     print(f"Training pairs for {cfg.scene_name}: {len(all_pairs)}")
@@ -493,14 +495,6 @@ def train_repair_model(cfg: RI3DConfig, shared_components=None):
         ).squeeze(0).to(device, dtype)
         return c_r, cl_r
 
-    # Hflip augmentation: doubles effective dataset size (~22 MB latents).
-    # Re-encode the flipped clean image (rather than flipping the latent) —
-    # VAE convolutions are not exactly flip-equivariant. Corrupted condition
-    # is image-space so flipping it directly is exact. Built in the same loop
-    # to avoid holding a per-pair cache of resized clean images on GPU.
-    do_hflip = cfg.repair_hflip_augment
-    hflip_corrupted, hflip_clean_lat = [], []
-
     with torch.no_grad():
         for corrupted, clean in all_pairs:
             c_r, cl_r = _resize_pair(corrupted, clean)
@@ -509,22 +503,21 @@ def train_repair_model(cfg: RI3DConfig, shared_components=None):
             ).latent_dist.sample() * vae.config.scaling_factor
             pair_corrupted_gpu.append(c_r)
             pair_clean_lat_gpu.append(cl_lat.squeeze(0))
-            if do_hflip:
-                cl_lat_flip = vae.encode(
-                    cl_r.flip(-1).unsqueeze(0) * 2 - 1
-                ).latent_dist.sample() * vae.config.scaling_factor
-                hflip_corrupted.append(c_r.flip(-1))
-                hflip_clean_lat.append(cl_lat_flip.squeeze(0))
-            # cl_r drops out of scope here → freed each iteration.
-
-    if do_hflip:
-        pair_corrupted_gpu.extend(hflip_corrupted)
-        pair_clean_lat_gpu.extend(hflip_clean_lat)
-        del hflip_corrupted, hflip_clean_lat
 
     n_pairs = len(pair_corrupted_gpu)
-    print(f"Pre-encoded {n_pairs} pairs on GPU"
-          + (" (incl. hflips)" if cfg.repair_hflip_augment else ""))
+    print(f"Pre-encoded {n_pairs} pairs on GPU")
+
+    # Per-pair sampling weights. Polish pairs are subtle-corruption and easier
+    # to learn; uniform sampling over-allocates training time to them and
+    # starves the heavy/L2O regimes. polish_sample_weight < 1.0 rebalances.
+    polish_w = float(cfg.polish_sample_weight)
+    pair_weights = [polish_w if t.startswith("loo_polish/") else 1.0
+                    for t in all_tags]
+    assert len(pair_weights) == n_pairs, (
+        f"weight/pair mismatch: {len(pair_weights)} vs {n_pairs}")
+    n_polish = sum(1 for t in all_tags if t.startswith("loo_polish/"))
+    print(f"  Sampling: {len(all_tags) - n_polish} normal × 1.0 + "
+          f"{n_polish} polish × {polish_w:.2f}")
 
     
     if _owns_components:
@@ -592,6 +585,13 @@ def train_repair_model(cfg: RI3DConfig, shared_components=None):
     losses = []
     iter_count = 0
 
+    # Pre-draw all pair indices in one weighted draw — faster than per-step
+    # random.choices and enforces the polish_sample_weight exactly.
+    sampled_pair_indices = random.choices(
+        range(n_pairs), weights=pair_weights, k=n_iters,
+    )
+    pair_iter = iter(sampled_pair_indices)
+
     for step in tqdm(range(n_steps), desc=f"Repair [{cfg.scene_name}]"):
         actual_bs = min(batch_size, n_iters - iter_count)
         if actual_bs <= 0:
@@ -599,7 +599,7 @@ def train_repair_model(cfg: RI3DConfig, shared_components=None):
 
         # Build batch (bs>=2 in normal case; bs=1 only for trailing odd step).
         if actual_bs == 1:
-            idx = random.randint(0, n_pairs - 1)
+            idx = next(pair_iter)
             c_full = pair_corrupted_gpu[idx]
             cl_full = pair_clean_lat_gpu[idx]
             _, h, w = c_full.shape
@@ -617,7 +617,7 @@ def train_repair_model(cfg: RI3DConfig, shared_components=None):
         else:
             corrupted_crops, noisy_lats, noises, ts = [], [], [], []
             for _ in range(actual_bs):
-                idx = random.randint(0, n_pairs - 1)
+                idx = next(pair_iter)
                 c_full = pair_corrupted_gpu[idx]
                 cl_full = pair_clean_lat_gpu[idx]
                 _, h, w = c_full.shape
