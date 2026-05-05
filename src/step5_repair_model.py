@@ -543,7 +543,7 @@ def train_repair_model(cfg: RI3DConfig, shared_components=None):
     # bs=1 on 8 GB Turing — bs=2 risks OOM when other processes share the
     # card (we measured 4.9 GB peak in isolation, but neighbors can take 2 GB+).
     gpu_mem_gb = torch.cuda.get_device_properties(device).total_memory / (1024 ** 3)
-    batch_size = 2 if gpu_mem_gb >= 16 else 1
+    batch_size = 1 if gpu_mem_gb >= 16 else 1
     n_steps = (n_iters + batch_size - 1) // batch_size
     text_embeds_b = text_embeds.expand(batch_size, -1, -1)
 
