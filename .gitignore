@@ -4,8 +4,8 @@ output/
 src/dust3r_visloc
 *.png
 *.pt
-dust3r
-croco
+src/dust3r
+src/croco
 bin
 lib
 lib64
