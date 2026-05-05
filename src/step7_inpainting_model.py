@@ -186,10 +186,12 @@ def train_inpainting_model(cfg: RI3DConfig, shared_components=None):
     n_iters = cfg.inpainting_train_iters
     max_t = noise_scheduler.config.num_train_timesteps
 
-    # Tier-based batch size. 8 GiB stays at 1 (tested OOM-safe with full UNet
-    # FT + grad ckpt + channels-last). Larger cards scale via the shared table.
-    from utils import batch_size_for
-    batch_size = batch_size_for("inpaint_train", device)
+    
+    gpu_mem_gb = torch.cuda.get_device_properties(device).total_memory / (1024 ** 3)
+    if gpu_mem_gb >= 24:
+        batch_size = 2
+    else:
+        batch_size = 1
     n_steps = (n_iters + batch_size - 1) // batch_size
     text_embeds_b = text_embeds.expand(batch_size, -1, -1)
 

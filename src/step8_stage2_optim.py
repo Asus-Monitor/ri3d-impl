@@ -40,13 +40,13 @@ from gaussian_trainer import (
 )
 from step4_gaussian_init import generate_elliptical_cameras, unproject_depth
 from step6_stage1_optim import (
-    load_repair_pipeline, repair_image, repair_images_batched, get_opacity_mask,
+    load_repair_pipeline, repair_image, get_opacity_mask,
 )
 from utils import (
     estimate_mono_depth, clear_mono_depth_cache,
     load_scene_data,
     compute_camera_weights,
-    archive_dir, batch_size_for,
+    archive_dir,
 )
 
 
@@ -116,74 +116,6 @@ def inpaint_missing_regions(pipe, rendered_image: torch.Tensor,
 
     missing_3ch = missing.unsqueeze(-1)
     return rendered_image * (1 - missing_3ch) + inpainted * missing_3ch
-
-
-def inpaint_missing_regions_batched(pipe,
-                                      rendered_images: list[torch.Tensor],
-                                      alpha_masks: list[torch.Tensor],
-                                      bg_masks: list[torch.Tensor],
-                                      cfg: RI3DConfig) -> list[torch.Tensor]:
-    """Batched inpainting across views. Falls back to single-view loop on 8 GiB.
-    All inputs must share H/W (true for stage2 refresh — every novel view
-    renders at K_avg / H / W).
-    """
-    if len(rendered_images) == 0:
-        return []
-
-    chunk = batch_size_for("diffusion_inference", cfg.device)
-    if chunk <= 1:
-        return [
-            inpaint_missing_regions(pipe, img, am, bm, cfg)
-            for img, am, bm in zip(rendered_images, alpha_masks, bg_masks)
-        ]
-
-    H, W = rendered_images[0].shape[:2]
-    device = rendered_images[0].device
-
-    out: list[torch.Tensor] = []
-    for start in range(0, len(rendered_images), chunk):
-        imgs = rendered_images[start:start + chunk]
-        ams = alpha_masks[start:start + chunk]
-        bms = bg_masks[start:start + chunk]
-        bs = len(imgs)
-
-        # Build per-view missing masks; if every view in this chunk has too
-        # little to do, just copy-through and skip the diffusion call.
-        missings = [(1 - am) * bm for am, bm in zip(ams, bms)]
-        per_view_counts = [m.sum().item() for m in missings]
-        if all(c < 100 for c in per_view_counts):
-            for img in imgs:
-                out.append(img.clone())
-            continue
-
-        img_b = torch.stack([
-            i.clamp(0, 1).permute(2, 0, 1) for i in imgs
-        ]).to(cfg.dtype)
-        mask_b = torch.stack([
-            m.unsqueeze(0) for m in missings
-        ]).to(cfg.dtype)
-
-        with torch.no_grad():
-            result = pipe(
-                prompt=[""] * bs,
-                image=img_b,
-                mask_image=mask_b,
-                height=H,
-                width=W,
-                strength=cfg.inpainting_strength,
-                num_inference_steps=cfg.inpainting_inference_steps,
-                guidance_scale=cfg.inpainting_guidance_scale,
-                output_type="pt",
-            ).images  # (bs, 3, H, W)
-
-        for k in range(bs):
-            if per_view_counts[k] < 100:
-                out.append(imgs[k].clone())
-                continue
-            inp = result[k].float().permute(1, 2, 0).to(device)
-            m3 = missings[k].unsqueeze(-1)
-            out.append(imgs[k] * (1 - m3) + inp * m3)
-    return out
 
 
 def project_inpainted_to_3d(inpainted_image: torch.Tensor, missing_mask: torch.Tensor,
@@ -424,21 +356,16 @@ def run_stage2(cfg: RI3DConfig):
                             print("  Loading inpainting pipeline...")
                             inpaint_pipe = load_inpainting_pipeline(cfg)
 
-                        # Run all inpaint pipeline calls as one batched diffusion
-                        # forward (or per-view loop on 8 GiB). Then project each
-                        # result to 3D and extend the GaussianModel ONCE per
-                        # cycle (per-view extend would re-create all 5 Adam
-                        # optimizers each call).
-                        ip_imgs = [renders_cache[j]["image"] for j in inpaint_views]
-                        ip_alphas = [renders_cache[j]["alpha_mask"] for j in inpaint_views]
-                        ip_bgs = [render_bg_masks[j] for j in inpaint_views]
-                        inpainted_results = inpaint_missing_regions_batched(
-                            inpaint_pipe, ip_imgs, ip_alphas, ip_bgs, cfg,
-                        )
-
+                        # Collect new Gaussians across all inpaint views, then
+                        # extend ONCE per cycle. Per-view extend re-creates all
+                        # 5 Adam optimizers each call (save+restore state).
                         batched_new_gs = None
-                        for j, inpainted in zip(inpaint_views, inpainted_results):
+                        for j in inpaint_views:
                             rc = renders_cache[j]
+                            inpainted = inpaint_missing_regions(
+                                inpaint_pipe, rc["image"], rc["alpha_mask"],
+                                render_bg_masks[j], cfg,
+                            )
                             inpainted_images[j] = inpainted.clamp(0, 1).detach()
 
                             missing_mask = ((1 - rc["alpha_mask"]) * render_bg_masks[j]).detach()
@@ -475,20 +402,12 @@ def run_stage2(cfg: RI3DConfig):
                 progress = step / max(cfg.stage2_max_iters - 1, 1)
                 cur_strength = s2_max + (s2_min - s2_max) * progress
 
-                # Pseudo-GT refresh: gather sources across all novel views and
-                # run one batched repair pass (per-view loop on 8 GiB).
-                src_list = [
-                    inpainted_images[j] if inpainted_images[j] is not None
-                    else renders_cache[j]["image"]
-                    for j in range(cfg.stage2_num_novel_views)
-                ]
-                repaired_list = repair_images_batched(
-                    repair_pipe, src_list, cfg,
-                    strength_override=cur_strength,
-                )
                 for j in range(cfg.stage2_num_novel_views):
-                    repaired = repaired_list[j].clamp(0, 1)
-                    pseudo_gt[j] = repaired.detach()
+                    rc = renders_cache[j]
+                    src = inpainted_images[j] if inpainted_images[j] is not None else rc["image"]
+                    repaired = repair_image(repair_pipe, src, cfg,
+                                            strength_override=cur_strength)
+                    pseudo_gt[j] = repaired.clamp(0, 1).detach()
 
                     mono_d = estimate_mono_depth(repaired, cfg)
                     cached_bg_masks[j] = compute_background_mask(

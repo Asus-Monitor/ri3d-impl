@@ -10,7 +10,7 @@ import torch
 from PIL import Image
 
 from config import RI3DConfig
-from utils import save_depth_vis, batch_size_for
+from utils import save_depth_vis
 
 
 def run_mono_depth(cfg: RI3DConfig, depth_pipe=None):
@@ -41,19 +41,15 @@ def run_mono_depth(cfg: RI3DConfig, depth_pipe=None):
     target_h, target_w = dust3r_depth_0.shape
     print(f"Target resolution (matching DUSt3R): {target_h} x {target_w}")
 
-    # Batch depth estimation: pass the full list and let the HF pipeline run the
-    # model forward in chunks of `bs`. n_views is small (typically 3) but with
-    # multi-scene prep and bs>=4 the internal pad-and-batch still saves the
-    # per-call kernel-launch overhead. On 8 GiB bs=1 preserves the original
-    # one-image-at-a-time path.
-    bs = batch_size_for("mono_depth_pipeline", cfg.device)
-    bs = max(1, min(bs, n_images))
-    print(f"  Running depth estimation on {n_images} images (batch_size={bs})...")
-    pil_images = [Image.open(p).convert("RGB") for p in image_paths]
-    results = depth_pipe(pil_images, batch_size=bs)
-
-    for i, (img_path, result) in enumerate(zip(image_paths, results)):
+    for i, img_path in enumerate(image_paths):
         name = Path(img_path).stem
+        print(f"  Processing view {i} ({name})...")
+
+        img = Image.open(img_path).convert("RGB")
+
+        # Run depth estimation
+        result = depth_pipe(img)
+        # result["depth"] is a PIL Image, result["predicted_depth"] is tensor
         depth_tensor = result["predicted_depth"]  # (1, H, W) or (H, W)
         if depth_tensor.dim() == 3:
             depth_tensor = depth_tensor.squeeze(0)
@@ -66,12 +62,15 @@ def run_mono_depth(cfg: RI3DConfig, depth_pipe=None):
             align_corners=False,
         ).squeeze()
 
+        # Save tensor
         torch.save(depth_resized.cpu(), mono_dir / f"mono_depth_{i:03d}.pt")
+
+        # Save visualization
         depth_np = depth_resized.cpu().numpy()
         save_depth_vis(depth_np, mono_dir / f"mono_depth_{i:03d}_{name}.png",
                        f"Mono Depth - View {i}")
-        print(f"  View {i} ({name}): depth range "
-              f"[{depth_np.min():.3f}, {depth_np.max():.3f}]")
+
+        print(f"    Depth range: [{depth_np.min():.3f}, {depth_np.max():.3f}]")
 
     # Cleanup only if we loaded it ourselves
     if _owns_pipe:

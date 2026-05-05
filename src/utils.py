@@ -19,54 +19,6 @@ import matplotlib.pyplot as plt
 from config import RI3DConfig
 
 
-# Per-operation batch sizes scale with detected VRAM. The 8 GiB tier preserves
-# the original single-sample paths so the desktop card (with ~1 GiB taken by the
-# OS, leaving ~7 GiB usable) keeps running unchanged. Higher tiers unlock the
-# headroom on 16/24/32 GiB server cards.
-#
-# Tiers are picked by total device memory reported by torch.cuda — that's the
-# physical card size, not free memory, so a 7.6 GiB Turing maps to the small
-# tier deterministically regardless of what else is on the GPU.
-#
-# Operation keys:
-#   "dust3r_inference"     pairs/forward through DUSt3R ViT-L
-#   "mono_depth_pipeline"  HF depth-estimation pipeline batch_size
-#   "repair_train"         step5 ControlNet fine-tune (full FT + grad ckpt)
-#   "inpaint_train"        step7 UNet fine-tune (full FT + grad ckpt)
-#   "diffusion_inference"  stage1/2 refresh: repair/inpaint pipeline calls
-def _vram_tier(gpu_mem_gb: float) -> str:
-    if gpu_mem_gb >= 30:
-        return "xl"     # 32 GiB server card
-    if gpu_mem_gb >= 22:
-        return "l"      # 24 GiB
-    if gpu_mem_gb >= 14:
-        return "m"      # 16 GiB
-    return "s"          # 8 GiB desktop (default — original behavior)
-
-
-_BATCH_TABLE = {
-    # op                    s   m   l   xl
-    "dust3r_inference":   {"s": 1, "m": 4,  "l": 8,  "xl": 16},
-    "mono_depth_pipeline":{"s": 1, "m": 2,  "l": 4,  "xl": 8},
-    "repair_train":       {"s": 1, "m": 2,  "l": 4,  "xl": 8},
-    "inpaint_train":      {"s": 1, "m": 2,  "l": 4,  "xl": 8},
-    "diffusion_inference":{"s": 1, "m": 1,  "l": 2,  "xl": 4},
-}
-
-
-def batch_size_for(op: str, device: str = "cuda") -> int:
-    """Return a tier-appropriate batch size for `op` on the current device.
-
-    Uses total VRAM (not free) to pick a deterministic tier. The s tier is the
-    8 GiB default and matches the original single-sample paths.
-    """
-    if not torch.cuda.is_available():
-        return 1
-    gpu_mem_gb = torch.cuda.get_device_properties(device).total_memory / (1024 ** 3)
-    tier = _vram_tier(gpu_mem_gb)
-    return _BATCH_TABLE[op][tier]
-
-
 def archive_dir(path: Path) -> Path | None:
     """If `path` exists, rename it to `path.N` for the next free N. Returns the new path."""
     path = Path(path)

@@ -13,7 +13,7 @@ import numpy as np
 import torch
 
 from config import RI3DConfig
-from utils import save_depth_vis, batch_size_for
+from utils import save_depth_vis
 
 
 def load_scene_images(scene_dir: Path) -> list[str]:
@@ -279,10 +279,8 @@ def run_dust3r(cfg: RI3DConfig, model=None):
     print(f"Created {len(pairs)} image pairs")
 
     # Pairwise inference
-    bs = batch_size_for("dust3r_inference", cfg.device)
-    bs = min(bs, len(pairs))
-    print(f"Running pairwise inference (batch_size={bs})...")
-    output = inference(pairs, model, cfg.device, batch_size=bs, verbose=True)
+    print("Running pairwise inference...")
+    output = inference(pairs, model, cfg.device, batch_size=1, verbose=True)
 
     # Global alignment
     print("Running global alignment...")
