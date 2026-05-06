@@ -53,7 +53,7 @@ Note: you can omit `--scene` and it will run steps across all scenes it finds (i
 `--train` runs all three training stages (LOO data, repair model, inpainting model). If you want to run only some of them, use the granular flags — they compose:
 
 ```bash
-python src/run_pipeline.py --prep --scene dataset/your-scene      # LOO pairs only
+python src/run_pipeline.py --prep --scene dataset/your-scene      # prep only
 python src/run_pipeline.py --train_loo --scene dataset/your-scene      # LOO pairs only
 python src/run_pipeline.py --train_repair --scene dataset/your-scene   # repair model only (needs LOO pairs)
 python src/run_pipeline.py --train_inpaint --scene dataset/your-scene  # inpainting model only
@@ -61,3 +61,20 @@ python src/run_pipeline.py --train_loo --train_repair --scene dataset/your-scene
 ```
 
 This takes quite a while. with 3 input views and RTX 2060S, 30-40min per scene. This can surely be improved a lot and im working on that while also getting the quality up at the same time. So its eventually usable for gsplat video :D
+
+## Running on RunPod / vast.ai
+with runpod or vast.ai you can rent a beefy gpu server if you're impatient (like me). The `runpod/` folder has helper scripts for this, see [`runpod/README.md`](runpod/README.md) for the full workflow.
+
+## Running on Modal
+You can also run the pipeline on [Modal](https://modal.com/). Modal makes it very easy and doesn't require messing with like server instances and copying files around. Check out the docstring at the top of `src/run_modal.py` for how to run it there.
+
+# Performance
+Here are the run-times for `prep` + `train_loo` + `train_repair` across different hardware, so you can estimate how long it'll take on your own system:
+
+| Hardware       | Time    |
+| -------------- | ------- |
+| RTX 2060 Super | 36 min  |
+| Modal L40S     | 14 min  |
+| RTX 5090       | 13 min  |
+| RTX Pro 6000   | 7.5 min |
+
