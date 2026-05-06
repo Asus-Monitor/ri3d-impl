@@ -229,6 +229,58 @@ def _resize_depth(d: torch.Tensor, H: int, W: int) -> torch.Tensor:
     ).squeeze()
 
 
+def refresh_repaired_views(
+    *,
+    repair_pipe,
+    repair_image_fn,
+    src_images: list[torch.Tensor],
+    cur_strength: float,
+    cfg: RI3DConfig,
+    compute_bg_mask: bool = True,
+):
+    """Run the repair pipeline + (optional) bg-mask computation across N views.
+
+    Centralizes the per-view loop body that step6 (stage 1) and step8 (stage 2)
+    both ran inline. Each src image is repaired in turn; if compute_bg_mask is
+    on, mono-depth is estimated on the repaired image and Otsu's threshold
+    yields the cached background mask used for opacity/inpaint regularization.
+
+    Args:
+        repair_pipe: a loaded ControlNet img2img pipeline (already on device).
+        repair_image_fn: callable(pipe, img, cfg, *, strength_override) -> tensor.
+            Passed in to avoid an import cycle (step6 owns repair_image).
+        src_images: list of (H, W, 3) GPU tensors in [0,1] — the input to repair
+            for each view (e.g. plain render in stage 1; render-or-inpainted in
+            stage 2).
+        cur_strength: the per-refresh DDIM denoise strength (already adapted).
+        compute_bg_mask: skip when the caller already has bg masks from another
+            source (e.g. stage 2 computes bg from rendered depth pre-inpaint).
+    Returns:
+        repaired_views: list of (H, W, 3) clamped repaired tensors.
+        bg_masks: list of (H, W) float tensors, or list of Nones if disabled.
+    """
+    from gaussian_trainer import compute_background_mask
+
+    repaired_views: list[torch.Tensor] = []
+    bg_masks: list[torch.Tensor | None] = []
+
+    for src in src_images:
+        repaired = repair_image_fn(
+            repair_pipe, src, cfg, strength_override=cur_strength,
+        ).clamp(0, 1)
+        repaired_views.append(repaired)
+
+        if compute_bg_mask:
+            mono_d = estimate_mono_depth(repaired, cfg)
+            bg_masks.append(
+                compute_background_mask(mono_d, cfg.bg_mask_n_clusters).to(repaired.device)
+            )
+        else:
+            bg_masks.append(None)
+
+    return repaired_views, bg_masks
+
+
 def load_scene_data(cfg: RI3DConfig):
     """Load the per-scene tensors shared by stage1/stage2 optimization.
 

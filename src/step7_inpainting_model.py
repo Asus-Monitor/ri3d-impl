@@ -291,6 +291,12 @@ def test_inpainting_model(cfg: RI3DConfig):
     pipe.scheduler = DPMSolverMultistepScheduler.from_config(
         pipe.scheduler.config, use_karras_sigmas=True)
     pipe.safety_checker = None
+    pipe.set_progress_bar_config(disable=True)
+    try:
+        import xformers  # noqa: F401
+        pipe.enable_xformers_memory_efficient_attention()
+    except Exception:
+        pass
 
     image_paths = cfg.load_image_paths()
     n_images = len(image_paths)

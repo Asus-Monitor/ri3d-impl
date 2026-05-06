@@ -33,13 +33,14 @@ import matplotlib.pyplot as plt
 from config import RI3DConfig
 from gaussian_trainer import (
     GaussianModel, SSIMLoss, LPIPSLoss, depth_correlation_loss,
-    reconstruction_loss, PlateauDetector, compute_background_mask,
+    reconstruction_loss, PlateauDetector,
 )
 from step4_gaussian_init import generate_elliptical_cameras, compute_scene_center
 from utils import (
     load_scene_data,
-    compute_camera_weights, estimate_mono_depth,
+    compute_camera_weights,
     archive_dir,
+    refresh_repaired_views,
 )
 
 
@@ -73,6 +74,10 @@ def load_repair_pipeline(cfg: RI3DConfig):
     # through the pipe call below, not on the scheduler config.
     pipe.scheduler = DDIMScheduler.from_config(pipe.scheduler.config)
     pipe.safety_checker = None
+    # Diffusers prints a 50-step tqdm per call; with 8 views × 3 refreshes per
+    # stage 1 + 10 views × dozens of refreshes in stage 2, that's hundreds of
+    # progress bars cluttering logs. Disable.
+    pipe.set_progress_bar_config(disable=True)
 
     try:
         import xformers  # noqa: F401
@@ -135,12 +140,6 @@ def repair_image(pipe, image_tensor: torch.Tensor, cfg: RI3DConfig,
 def get_opacity_mask(alpha: torch.Tensor, threshold: float = 0.5) -> torch.Tensor:
     """Binary mask from rendered alpha: M_α = (alpha > threshold)."""
     return (alpha.squeeze(-1) > threshold).float()
-
-
-def get_background_mask(depth: torch.Tensor, cfg: RI3DConfig | None = None) -> torch.Tensor:
-    """Background mask via agglomerative clustering on depth (per paper Sec 4.3)."""
-    n_clusters = cfg.bg_mask_n_clusters if cfg is not None else 2
-    return compute_background_mask(depth, n_clusters)
 
 
 def run_stage1(cfg: RI3DConfig):
@@ -238,42 +237,48 @@ def run_stage1(cfg: RI3DConfig):
             cur_strength = s_max + (s_min - s_max) * progress
             ema_alpha = 1.0 if step == warmup else 0.3
             print(f"\n  Refresh at step {step} (strength={cur_strength:.3f}, ema_alpha={ema_alpha:.2f})...")
-            coverage_sum = 0.0
-            with torch.no_grad():
-                for j in range(n_nov):
-                    # Refresh only needs image + alpha; depth comes from
-                    # mono-depth of the repaired image (paper §4.3).
-                    r = model.render(novel_w2c[j], K_avg, H, W, return_depth=False)
-                    repaired = repair_image(repair_pipe, r["image"], cfg,
-                                            strength_override=cur_strength)
-                    repaired = repaired.clamp(0, 1)
-                    if pseudo_gt[j] is None:
-                        pseudo_gt[j] = repaired.detach()
-                    else:
-                        pseudo_gt[j] = ((1 - ema_alpha) * pseudo_gt[j]
-                                        + ema_alpha * repaired).detach()
 
-                    mono_d = estimate_mono_depth(repaired, cfg)
-                    cached_bg_masks[j] = get_background_mask(mono_d, cfg).to(device)
+            # Single batched gsplat call for all M novel views (was n_nov
+            # separate kernel launches). Refresh-time renders only need image
+            # + alpha; mono-depth is computed on the repaired image (§4.3).
+            K_b = K_avg.unsqueeze(0).expand(n_nov, -1, -1).to(device)
+            batch = model.render_batch(novel_w2c, K_b, H, W, return_depth=False)
+            rendered_imgs = batch["image"]    # (n_nov, H, W, 3)
+            rendered_alphas = batch["alpha"]   # (n_nov, H, W, 1)
+            src_imgs = [rendered_imgs[j] for j in range(n_nov)]
 
-                    # Diagnostic: track M_α coverage across refreshes. If this
-                    # grows monotonically, the content ratchet is winning →
-                    # bump loss_opacity_reg_weight in config.
-                    coverage_sum += get_opacity_mask(r["alpha"]).mean().item()
+            repaired_views, bg_masks = refresh_repaired_views(
+                repair_pipe=repair_pipe, repair_image_fn=repair_image,
+                src_images=src_imgs, cur_strength=cur_strength, cfg=cfg,
+                compute_bg_mask=True,
+            )
 
-                    if j < 3:
-                        fig, axes = plt.subplots(1, 3, figsize=(15, 5))
-                        axes[0].imshow(r["image"].clamp(0,1).cpu().numpy())
-                        axes[0].set_title(f"Rendered (step {step})")
-                        axes[1].imshow(pseudo_gt[j].cpu().numpy())
-                        axes[1].set_title("Pseudo GT (repaired)")
-                        axes[2].imshow(r["alpha"].squeeze(-1).cpu().numpy(), cmap="gray")
-                        axes[2].set_title("Alpha")
-                        for ax in axes: ax.axis("off")
-                        fig.savefig(render_dir / f"step{step:05d}_novel{j}.png",
-                                    dpi=120, bbox_inches="tight")
-                        plt.close(fig)
-            print(f"    M_α coverage (mean over {n_nov} novel views): {coverage_sum/n_nov:.4f}")
+            # Diagnostic: M_α coverage averaged over views. Monotonic growth
+            # across refreshes signals the content ratchet — bump
+            # loss_opacity_reg_weight in config.
+            coverage_sum = get_opacity_mask(rendered_alphas).mean().item()
+
+            for j in range(n_nov):
+                repaired = repaired_views[j]
+                pseudo_gt[j] = (
+                    repaired.detach() if pseudo_gt[j] is None
+                    else ((1 - ema_alpha) * pseudo_gt[j] + ema_alpha * repaired).detach()
+                )
+                cached_bg_masks[j] = bg_masks[j]
+
+                if j < 3:
+                    fig, axes = plt.subplots(1, 3, figsize=(15, 5))
+                    axes[0].imshow(rendered_imgs[j].clamp(0, 1).cpu().numpy())
+                    axes[0].set_title(f"Rendered (step {step})")
+                    axes[1].imshow(pseudo_gt[j].cpu().numpy())
+                    axes[1].set_title("Pseudo GT (repaired)")
+                    axes[2].imshow(rendered_alphas[j].squeeze(-1).cpu().numpy(), cmap="gray")
+                    axes[2].set_title("Alpha")
+                    for ax in axes: ax.axis("off")
+                    fig.savefig(render_dir / f"step{step:05d}_novel{j}.png",
+                                dpi=120, bbox_inches="tight")
+                    plt.close(fig)
+            print(f"    M_α coverage (mean over {n_nov} novel views): {coverage_sum:.4f}")
 
 
         ref_idx = step % n_images

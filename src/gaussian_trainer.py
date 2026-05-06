@@ -128,6 +128,45 @@ class GaussianModel:
         )
         return rcolors[..., :3]
 
+    def render_batch(self, w2c_b: torch.Tensor, K_b: torch.Tensor,
+                       H: int, W: int,
+                       return_depth: bool = False) -> dict:
+        """No-grad batched render: collapse C cameras into one gsplat kernel.
+
+        Used at refresh time in step6/step8 where we render all M novel views
+        before per-view diffusion. Single gsplat call instead of C calls cuts
+        kernel-launch overhead (the same lever step5's `render_loss_image`
+        uses for LOO data-gen).
+
+        Args:
+            w2c_b: (C, 4, 4) world-to-camera
+            K_b:   (C, 3, 3) intrinsics
+        Returns dict with 'image' (C, H, W, 3), 'alpha' (C, H, W, 1), and
+        optionally 'depth' (C, H, W, 1).
+        """
+        render_mode = "RGB+D" if return_depth else "RGB"
+        with torch.no_grad():
+            render_colors, render_alphas, _ = rasterization(
+                means=self.params["means"],
+                quats=self.params["quats"],
+                scales=torch.exp(self.params["scales"]),
+                opacities=torch.sigmoid(self.params["opacities"]),
+                colors=self.params["colors"],
+                viewmats=w2c_b, Ks=K_b,
+                width=W, height=H,
+                sh_degree=SH_DEGREE,
+                packed=True,
+                near_plane=0.01, far_plane=1000.0,
+                render_mode=render_mode,
+            )
+        result = {
+            "image": render_colors[..., :3],   # (C, H, W, 3)
+            "alpha": render_alphas,             # (C, H, W, 1)
+        }
+        if return_depth:
+            result["depth"] = render_colors[..., 3:4]  # (C, H, W, 1)
+        return result
+
     def render_for_loss(self, w2c: torch.Tensor, K: torch.Tensor, H: int, W: int,
                          bg_color: torch.Tensor | None = None,
                          render_mode: str = "RGB+D") -> dict:

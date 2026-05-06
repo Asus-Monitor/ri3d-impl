@@ -46,6 +46,7 @@ from utils import (
     load_scene_data,
     compute_camera_weights,
     archive_dir,
+    refresh_repaired_views,
 )
 
 
@@ -71,6 +72,17 @@ def load_inpainting_pipeline(cfg: RI3DConfig):
     pipe.scheduler = DPMSolverMultistepScheduler.from_config(
         pipe.scheduler.config, use_karras_sigmas=True)
     pipe.safety_checker = None
+    pipe.set_progress_bar_config(disable=True)
+
+    # xformers: applied on the personalized UNet AND the frozen base modules.
+    # Saves ~20-30% VRAM on inpaint inference (matters on the 8 GiB local card)
+    # at no quality cost. Repair pipeline already enables this via
+    # load_repair_pipeline; matching here.
+    try:
+        import xformers  # noqa: F401
+        pipe.enable_xformers_memory_efficient_attention()
+    except Exception:
+        pass
 
     return pipe
 
@@ -276,10 +288,16 @@ def run_stage2(cfg: RI3DConfig):
     input_w2c = torch.linalg.inv(poses)
     novel_w2c = torch.linalg.inv(novel_c2w)
 
-    
-    inpaint_pipe = None
-    repair_pipe = None
-
+    # Pre-load BOTH pipelines once. The earlier conditional load (first refresh)
+    # spun up multi-GB diffusion models mid-tqdm, causing a visible stall. The
+    # repair pipeline is needed every refresh; the inpaint pipeline is needed
+    # until cfg.stage2_inpaint_cutoff and then freed once.
+    print("Loading repair pipeline for Stage 2...")
+    repair_pipe = load_repair_pipeline(cfg)
+    inpaint_pipe = (load_inpainting_pipeline(cfg)
+                    if cfg.stage2_inpaint_cutoff > 0 else None)
+    if inpaint_pipe is not None:
+        print("Loaded inpainting pipeline.")
 
     pseudo_gt = [None] * cfg.stage2_num_novel_views
     inpainted_images = [None] * cfg.stage2_num_novel_views
@@ -310,34 +328,37 @@ def run_stage2(cfg: RI3DConfig):
             print(f"\n  Refresh cycle at step {step}...")
 
             do_inpaint = step < cfg.stage2_inpaint_cutoff
+            n_nov = cfg.stage2_num_novel_views
 
             with torch.no_grad():
-                # Render all novel views. Depth is only needed when inpainting
-                # this cycle (used for background-mask & 3D unprojection).
+                # Single batched gsplat call for all M novel views (was n_nov
+                # separate kernel launches). Depth is only needed when this
+                # cycle does inpainting.
+                K_b = K_avg.unsqueeze(0).expand(n_nov, -1, -1).to(device)
+                batch = model.render_batch(novel_w2c, K_b, H, W,
+                                            return_depth=do_inpaint)
                 renders_cache = {}
-                for j in range(cfg.stage2_num_novel_views):
-                    r = model.render(novel_w2c[j], K_avg, H, W, return_depth=do_inpaint)
-                    alpha_mask = get_opacity_mask(r["alpha"])
+                for j in range(n_nov):
                     rc = {
-                        "image": r["image"].detach(),
-                        "alpha": r["alpha"].detach(),
-                        "alpha_mask": alpha_mask,
+                        "image": batch["image"][j],
+                        "alpha": batch["alpha"][j],
+                        "alpha_mask": get_opacity_mask(batch["alpha"][j]),
                     }
                     if do_inpaint:
-                        rc["depth"] = r["depth"].detach()
+                        rc["depth"] = batch["depth"][j]
                     renders_cache[j] = rc
 
                 # Inpainted-image cache resets per cycle: a view that was
                 # inpainted last cycle but isn't this cycle reverts to plain
                 # repair supervision.
-                for j in range(cfg.stage2_num_novel_views):
+                for j in range(n_nov):
                     inpainted_images[j] = None
 
                 if do_inpaint:
                     # Background mask from the rendered depth (used to find
                     # holes against background in inpaint-candidate selection).
                     render_bg_masks = {}
-                    for j in range(cfg.stage2_num_novel_views):
+                    for j in range(n_nov):
                         render_bg_masks[j] = compute_background_mask(
                             renders_cache[j]["depth"].squeeze(-1),
                             cfg.bg_mask_n_clusters,
@@ -345,16 +366,12 @@ def run_stage2(cfg: RI3DConfig):
                         renders_cache[j]["bg_mask"] = render_bg_masks[j]
 
                     inpaint_views = select_inpaint_views(
-                        renders_cache, cfg.stage2_num_novel_views,
+                        renders_cache, n_nov,
                         cfg.stage2_num_inpaint_views, inpaint_cycle,
                     )
                     inpaint_cycle += 1
 
-                    if inpaint_views:
-                        if inpaint_pipe is None:
-                            print("  Loading inpainting pipeline...")
-                            inpaint_pipe = load_inpainting_pipeline(cfg)
-
+                    if inpaint_views and inpaint_pipe is not None:
                         # Collect new Gaussians across all inpaint views, then
                         # extend ONCE per cycle. Per-view extend re-creates all
                         # 5 Adam optimizers each call (save+restore state).
@@ -386,32 +403,31 @@ def run_stage2(cfg: RI3DConfig):
                             model.extend_with_gaussians(batched_new_gs, cfg)
                             print(f"    +{model.n_gaussians - n_before} Gaussians "
                                   f"({len(inpaint_views)} views, total: {model.n_gaussians})")
-                else:
-                    if inpaint_pipe is not None:
-                        del inpaint_pipe
-                        inpaint_pipe = None
-                        clear_mono_depth_cache()
-                        torch.cuda.empty_cache()
-                        print("  Freed inpainting + depth models (past cutoff)")
-
-                if repair_pipe is None:
-                    print("  Loading repair pipeline...")
-                    repair_pipe = load_repair_pipeline(cfg)
+                elif inpaint_pipe is not None:
+                    # First cycle past the cutoff: free the inpaint pipeline
+                    # (we won't use it again) and the cached mono-depth model.
+                    del inpaint_pipe
+                    inpaint_pipe = None
+                    clear_mono_depth_cache()
+                    torch.cuda.empty_cache()
+                    print("  Freed inpainting + depth models (past cutoff)")
 
                 progress = step / max(cfg.stage2_max_iters - 1, 1)
                 cur_strength = s2_max + (s2_min - s2_max) * progress
 
-                for j in range(cfg.stage2_num_novel_views):
-                    rc = renders_cache[j]
-                    src = inpainted_images[j] if inpainted_images[j] is not None else rc["image"]
-                    repaired = repair_image(repair_pipe, src, cfg,
-                                            strength_override=cur_strength)
-                    pseudo_gt[j] = repaired.clamp(0, 1).detach()
-
-                    mono_d = estimate_mono_depth(repaired, cfg)
-                    cached_bg_masks[j] = compute_background_mask(
-                        mono_d, cfg.bg_mask_n_clusters
-                    ).to(device)
+                src_imgs = [
+                    inpainted_images[j] if inpainted_images[j] is not None
+                    else renders_cache[j]["image"]
+                    for j in range(n_nov)
+                ]
+                repaired_views, bg_masks = refresh_repaired_views(
+                    repair_pipe=repair_pipe, repair_image_fn=repair_image,
+                    src_images=src_imgs, cur_strength=cur_strength, cfg=cfg,
+                    compute_bg_mask=True,
+                )
+                for j in range(n_nov):
+                    pseudo_gt[j] = repaired_views[j].detach()
+                    cached_bg_masks[j] = bg_masks[j]
 
                 torch.cuda.empty_cache()
 
