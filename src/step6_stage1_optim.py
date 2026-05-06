@@ -23,11 +23,8 @@ Outputs:
   - outputs/<scene>/stage1_loss.png        loss curve
 """
 import argparse
-import random
 from pathlib import Path
-import numpy as np
 import torch
-from PIL import Image
 from tqdm import tqdm
 import matplotlib
 matplotlib.use("Agg")
@@ -133,12 +130,6 @@ def repair_image(pipe, image_tensor: torch.Tensor, cfg: RI3DConfig,
         ).images
 
     return result.float().squeeze(0).permute(1, 2, 0).to(device)
-
-
-def compute_camera_distance_weight(novel_c2w: torch.Tensor,
-                                     input_c2ws: torch.Tensor) -> torch.Tensor:
-    """Single-novel-cam compatibility wrapper around compute_camera_weights."""
-    return compute_camera_weights(novel_c2w.unsqueeze(0), input_c2ws)[0]
 
 
 def get_opacity_mask(alpha: torch.Tensor, threshold: float = 0.5) -> torch.Tensor:

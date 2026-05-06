@@ -5,7 +5,6 @@ Outputs per scene:
 """
 import argparse
 from pathlib import Path
-import numpy as np
 import torch
 from PIL import Image
 

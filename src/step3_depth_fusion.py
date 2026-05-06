@@ -28,7 +28,6 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
 from config import RI3DConfig
-from utils import save_depth_vis
 
 
 def save_comparison(depths: dict[str, np.ndarray], path: Path, suptitle: str = ""):

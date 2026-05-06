@@ -6,7 +6,6 @@ Provides:
   - Background mask via agglomerative clustering
   - Plateau detection for early stopping
 """
-import math
 import numpy as np
 import torch
 import torch.nn as nn
@@ -52,10 +51,6 @@ class GaussianModel:
 
     def state_dict(self):
         return {k: v.data.clone() for k, v in self.params.items()}
-
-    def load_state_dict(self, d):
-        for k, v in d.items():
-            self.params[k].data.copy_(v)
 
     def render(self, w2c: torch.Tensor, K: torch.Tensor, H: int, W: int,
                bg_color: torch.Tensor | None = None,
