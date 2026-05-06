@@ -19,6 +19,60 @@ import matplotlib.pyplot as plt
 from config import RI3DConfig
 
 
+_BATCH_TABLE = {
+    # op                    s   m   l   xl
+    "repair_train":       {"s": 1, "m": 2, "l": 4, "xl": 8},
+    "inpaint_train":      {"s": 1, "m": 2, "l": 4, "xl": 8},
+}
+
+
+def _vram_tier(gpu_mem_gb: float) -> str:
+    """Bucket total VRAM into a coarse tier used by `batch_size_for`."""
+    if gpu_mem_gb >= 40:
+        return "xl"     # 48 GiB Modal L40S
+    if gpu_mem_gb >= 28:
+        return "l"      # 32 GiB 5090
+    if gpu_mem_gb >= 14:
+        return "m"      # 16/24 GiB
+    return "s"          # 8 GiB 2060S — original single-sample path
+
+
+def batch_size_for(op: str, device: str = "cuda") -> int:
+    """Tier-appropriate batch size for `op` on the current device.
+
+    Indexes by total VRAM (not free), so a 7.6 GiB Turing maps to "s"
+    deterministically regardless of what else is on the GPU. The "s" tier
+    preserves the original bs=1 paths.
+    """
+    if not torch.cuda.is_available():
+        return 1
+    gpu_mem_gb = torch.cuda.get_device_properties(device).total_memory / (1024 ** 3)
+    return _BATCH_TABLE[op][_vram_tier(gpu_mem_gb)]
+
+
+def enable_fast_math(verbose: bool = False) -> None:
+    """One-shot CUDA perf toggles. Idempotent — safe to call from every entry path.
+
+    - cuDNN benchmark: pick the fastest conv kernel per input shape (was already
+      set in run_pipeline.main; lifted here so single-step / Modal entries get it
+      too).
+    - TF32 on matmul + cuDNN: ~2× free on Ampere/Ada/Hopper/Blackwell tensor
+      cores at <1e-3 numerical drift — fine for our inference and optimization.
+    - float32 matmul precision "high": same TF32 path via the newer API.
+    """
+    torch.backends.cudnn.benchmark = True
+    torch.backends.cuda.matmul.allow_tf32 = True
+    torch.backends.cudnn.allow_tf32 = True
+    try:
+        torch.set_float32_matmul_precision("high")
+    except Exception:
+        pass
+    if verbose and torch.cuda.is_available():
+        name = torch.cuda.get_device_name(0)
+        gb = torch.cuda.get_device_properties(0).total_memory / (1024 ** 3)
+        print(f"[fast-math] {name} ({gb:.1f} GiB), TF32 on, cuDNN benchmark on")
+
+
 def archive_dir(path: Path) -> Path | None:
     """If `path` exists, rename it to `path.N` for the next free N. Returns the new path."""
     path = Path(path)

@@ -103,6 +103,36 @@ class GaussianModel:
 
         return result
 
+    def render_loss_image(self, viewmats_b: torch.Tensor, Ks_b: torch.Tensor,
+                            H: int, W: int) -> torch.Tensor:
+        """Tight RGB-only render for hot training loops. Returns (C, H, W, 3).
+
+        Caller passes already-batched `(C, 4, 4)` viewmats and `(C, 3, 3)` Ks
+        (squeeze the leading axis if you want the single-camera shape). Skips
+        the dict construction, per-call `.unsqueeze().to(device)`, and the
+        depth/alpha unpacking that `render_for_loss` does — those are tiny
+        individually but real over the LOO data-gen's ~58k inner-loop
+        iterations across blob + main + polish + L2O phases per scene.
+
+        C > 1 is supported: gsplat batches the rasterization in one kernel
+        call, which is the actual lever for GPU utilization on big cards.
+        """
+        rcolors, _, _ = rasterization(
+            means=self.params["means"],
+            quats=self.params["quats"],
+            scales=torch.exp(self.params["scales"]),
+            opacities=torch.sigmoid(self.params["opacities"]),
+            colors=self.params["colors"],
+            viewmats=viewmats_b,
+            Ks=Ks_b,
+            width=W, height=H,
+            sh_degree=SH_DEGREE,
+            packed=True,
+            near_plane=0.01, far_plane=1000.0,
+            render_mode="RGB",
+        )
+        return rcolors[..., :3]
+
     def render_for_loss(self, w2c: torch.Tensor, K: torch.Tensor, H: int, W: int,
                          bg_color: torch.Tensor | None = None,
                          render_mode: str = "RGB+D") -> dict:
@@ -135,72 +165,72 @@ class GaussianModel:
             result["depth"] = render_colors[0, :, :, 3:4]
         return result
 
-    def setup_optimizers(self, cfg: RI3DConfig) -> dict:
-        """Create per-parameter optimizers.
+    def setup_optimizers(self, cfg: RI3DConfig):
+        """Create one fused Adam covering all 5 Gaussian param groups.
 
-        fused=True: single CUDA kernel per Adam step instead of one per param
-        group; meaningful with our 5 small param groups in a tight LOO loop.
+        Earlier this was 5 separate Adam(fused=True) instances. Each step
+        ran 5 Python `optimizer.step()` calls + 5 fused kernel launches.
+        Collapsing to one optimizer with 5 param groups lets fused Adam's
+        foreach path span all groups (same dtype/device), and cuts Python
+        overhead per gsplat step — measurable in the LOO inner loop, which
+        runs ~58k iterations × N scenes for repair-data generation alone.
         """
-        self._optimizers = {
-            "means":     torch.optim.Adam([self.params["means"]], lr=cfg.stage1_lr_position, fused=True),
-            "scales":    torch.optim.Adam([self.params["scales"]], lr=cfg.stage1_lr_scaling, fused=True),
-            "quats":     torch.optim.Adam([self.params["quats"]], lr=cfg.stage1_lr_rotation, fused=True),
-            "opacities": torch.optim.Adam([self.params["opacities"]], lr=cfg.stage1_lr_opacity, fused=True),
-            "colors":    torch.optim.Adam([self.params["colors"]], lr=cfg.stage1_lr_sh, fused=True),
-        }
-        return self._optimizers
+        self._optimizer = torch.optim.Adam([
+            {"params": [self.params["means"]],     "lr": cfg.stage1_lr_position},
+            {"params": [self.params["scales"]],    "lr": cfg.stage1_lr_scaling},
+            {"params": [self.params["quats"]],     "lr": cfg.stage1_lr_rotation},
+            {"params": [self.params["opacities"]], "lr": cfg.stage1_lr_opacity},
+            {"params": [self.params["colors"]],    "lr": cfg.stage1_lr_sh},
+        ], fused=True)
+        return self._optimizer
 
     def extend_with_gaussians(self, new_gaussians: dict, cfg: 'RI3DConfig'):
-        """Add new Gaussians while preserving optimizer state for existing ones.
+        """Add new Gaussians while preserving Adam state for existing ones.
 
-        Unlike recreating optimizers from scratch, this:
-          1. Saves Adam momentum (exp_avg) and variance (exp_avg_sq) for old Gaussians
+        Unlike recreating the optimizer from scratch, this:
+          1. Saves Adam momentum/variance per param
           2. Extends parameters by concatenating old + new
-          3. Creates new optimizers pointing to the new Parameters
-          4. Restores saved Adam state, padded with zeros for new elements
+          3. Creates a fresh optimizer pointing at the new Parameters
+          4. Restores saved state, padded with zeros for new elements
         """
         device = self.device
         n_new = new_gaussians["means"].shape[0]
 
-        # --- Save optimizer state for each parameter ---
+        keys = list(self.params.keys())
         saved_states = {}
-        for key, opt in self._optimizers.items():
+        for key in keys:
             param = self.params[key]
-            if param in opt.state:
-                s = opt.state[param]
+            if param in self._optimizer.state:
+                s = self._optimizer.state[param]
                 saved_states[key] = {
                     'step': s['step'].clone(),
                     'exp_avg': s['exp_avg'].clone(),
                     'exp_avg_sq': s['exp_avg_sq'].clone(),
                 }
 
-        # --- Extend parameters ---
-        for key in self.params:
+        for key in keys:
             old_data = self.params[key].data
             new_data = new_gaussians[key].float().to(device)
             self.params[key] = nn.Parameter(torch.cat([old_data, new_data], dim=0))
 
-        # --- Create new optimizers (pointing to new Parameters) ---
         self.setup_optimizers(cfg)
 
-        # --- Restore saved state, padded with zeros for new elements ---
-        for key, opt in self._optimizers.items():
-            param = self.params[key]
-            if key in saved_states:
-                ss = saved_states[key]
-                pad_shape = [n_new] + list(ss['exp_avg'].shape[1:])
-                opt.state[param] = {
-                    'step': ss['step'],
-                    'exp_avg': torch.cat([ss['exp_avg'],
-                                          torch.zeros(pad_shape, device=device)], dim=0),
-                    'exp_avg_sq': torch.cat([ss['exp_avg_sq'],
-                                             torch.zeros(pad_shape, device=device)], dim=0),
-                }
+        for key in keys:
+            if key not in saved_states:
+                continue
+            ss = saved_states[key]
+            pad_shape = [n_new] + list(ss['exp_avg'].shape[1:])
+            self._optimizer.state[self.params[key]] = {
+                'step': ss['step'],
+                'exp_avg': torch.cat([ss['exp_avg'],
+                                      torch.zeros(pad_shape, device=device)], dim=0),
+                'exp_avg_sq': torch.cat([ss['exp_avg_sq'],
+                                         torch.zeros(pad_shape, device=device)], dim=0),
+            }
 
     def optimizer_step(self):
-        for opt in self._optimizers.values():
-            opt.step()
-            opt.zero_grad(set_to_none=True)
+        self._optimizer.step()
+        self._optimizer.zero_grad(set_to_none=True)
 
 
 # --- Loss functions ---

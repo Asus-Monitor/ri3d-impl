@@ -180,52 +180,43 @@ def train_inpainting_model(cfg: RI3DConfig, shared_components=None):
     n_params = sum(p.numel() for p in unet.parameters() if p.requires_grad)
     print(f"Full UNet fine-tuning: {n_params:,} trainable parameters")
 
-    import bitsandbytes as bnb
-    optimizer = bnb.optim.AdamW8bit(unet.parameters(), lr=cfg.inpainting_lr, weight_decay=1e-2)
-
     n_iters = cfg.inpainting_train_iters
     max_t = noise_scheduler.config.num_train_timesteps
 
-    
-    gpu_mem_gb = torch.cuda.get_device_properties(device).total_memory / (1024 ** 3)
-    if gpu_mem_gb >= 24:
-        batch_size = 1
-    else:
-        batch_size = 1
-    n_steps = (n_iters + batch_size - 1) // batch_size
-    text_embeds_b = text_embeds.expand(batch_size, -1, -1)
+    # batch_size = 1, hardcoded — same reasoning as step5: linear LR
+    # scaling diverges on diffusion ε-loss (gradient variance is
+    # heavy-tailed across timesteps), and the canonical SD-inpainting
+    # recipes (RealFill / diffusers train_realfill.py) keep LR fixed and
+    # use grad accumulation for stability, not wall-clock speedup. There's
+    # no batching path that's both fast and paper-quality here.
+    batch_size = 1
+    n_steps = n_iters
+    text_embeds_b = text_embeds  # already (1, 77, 768)
 
-    print(f"Training inpainting UNet (full fine-tune) for {n_iters} iterations "
-          f"(batch={batch_size}) on {n_images} images...")
+    import bitsandbytes as bnb
+    optimizer = bnb.optim.AdamW8bit(unet.parameters(), lr=cfg.inpainting_lr,
+                                      weight_decay=1e-2)
+
+    print(f"Training inpainting UNet (full fine-tune): bs={batch_size}, "
+          f"n_steps={n_steps}, lr={cfg.inpainting_lr:.2e}, images={n_images}")
     losses = []
-    iter_count = 0
 
     for step in tqdm(range(n_steps), desc=f"Inpainting [{cfg.scene_name}]"):
-        actual_bs = min(batch_size, n_iters - iter_count)
-        if actual_bs <= 0:
-            break
+        idx = random.randint(0, n_images - 1)
+        img_t = img_tensors_gpu[idx]
+        full_lat = clean_latents_gpu[idx]
+        _, h, w = img_t.shape
+        x0 = random.randint(0, max(0, (w - 512) // 8)) * 8
+        y0 = random.randint(0, max(0, (h - 512) // 8)) * 8
+        lx, ly = x0 // 8, y0 // 8
+        crop = img_t[:, y0:y0+512, x0:x0+512].unsqueeze(0)
+        clean_lat_b = full_lat[:, ly:ly+latent_crop, lx:lx+latent_crop].unsqueeze(0)
+        mask = random_mask_torch(512, device, dtype)
+        mask_lat_b = F.interpolate(mask, size=(latent_crop, latent_crop), mode="nearest")
+        masked_img_b = crop * (1 - mask)
 
-        def _sample_one():
-            """Pick image, sample 512 crop, build mask, return per-sample tensors."""
-            idx = random.randint(0, n_images - 1)
-            img_t = img_tensors_gpu[idx]
-            full_lat = clean_latents_gpu[idx]
-            _, h, w = img_t.shape
-            x0 = random.randint(0, max(0, (w - 512) // 8)) * 8
-            y0 = random.randint(0, max(0, (h - 512) // 8)) * 8
-            lx, ly = x0 // 8, y0 // 8
-            crop = img_t[:, y0:y0+512, x0:x0+512].unsqueeze(0)
-            cl = full_lat[:, ly:ly+latent_crop, lx:lx+latent_crop].unsqueeze(0)
-            mask = random_mask_torch(512, device, dtype)
-            mask_lat = F.interpolate(mask, size=(latent_crop, latent_crop), mode="nearest")
-            return crop * (1 - mask), mask_lat, cl
-
-        crops, mask_lats, clean_lats = zip(*[_sample_one() for _ in range(actual_bs)])
-        masked_img_b = torch.cat(crops)
-        mask_lat_b = torch.cat(mask_lats)
-        clean_lat_b = torch.cat(clean_lats)
         noise_b = torch.randn_like(clean_lat_b)
-        t_b = torch.randint(0, max_t, (actual_bs,), device=device).long()
+        t_b = torch.randint(0, max_t, (1,), device=device).long()
 
         with torch.no_grad():
             masked_lat_b = vae.encode(masked_img_b * 2 - 1).latent_dist.sample() * scale
@@ -235,7 +226,7 @@ def train_inpainting_model(cfg: RI3DConfig, shared_components=None):
             memory_format=torch.channels_last)
 
         # No autocast: model + tensors already fp16.
-        noise_pred = unet(unet_input, t_b, encoder_hidden_states=text_embeds_b[:actual_bs]).sample
+        noise_pred = unet(unet_input, t_b, encoder_hidden_states=text_embeds_b).sample
 
         loss = F.mse_loss(noise_pred.float(), noise_b.float())
         loss.backward()
@@ -245,12 +236,11 @@ def train_inpainting_model(cfg: RI3DConfig, shared_components=None):
         optimizer.step()
         optimizer.zero_grad(set_to_none=True)
 
-        iter_count += actual_bs
         losses.append(loss.detach())  # GPU tensor; sync deferred to print
-        if iter_count % 100 < batch_size or step == n_steps - 1:
-            recent_t = torch.stack(losses[-max(1, 100 // batch_size):]).float()
+        if (step + 1) % 100 == 0 or step == n_steps - 1:
+            recent_t = torch.stack(losses[-100:]).float()
             avg_loss = recent_t.mean().item()
-            print(f"  Step ~{min(iter_count, n_iters)}: loss = {avg_loss:.6f}")
+            print(f"  Step {step + 1}: loss = {avg_loss:.6f}")
 
     unet.save_pretrained(model_dir)
     print(f"Saved inpainting model to {model_dir}")
@@ -372,6 +362,8 @@ def run_step7(cfg: RI3DConfig, shared_components=None):
 
 
 if __name__ == "__main__":
+    from utils import enable_fast_math
+    enable_fast_math(verbose=True)
     parser = argparse.ArgumentParser(description="Step 7: Train inpainting model")
     parser.add_argument("--scene", type=str, required=True, help="Path to scene dir")
     parser.add_argument("--dataset", type=str, default=None, help="Dataset root")

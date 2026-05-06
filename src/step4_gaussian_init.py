@@ -498,6 +498,8 @@ def run_step4(cfg: RI3DConfig):
 
 
 if __name__ == "__main__":
+    from utils import enable_fast_math
+    enable_fast_math(verbose=True)
     parser = argparse.ArgumentParser(description="Step 4: Gaussian initialization + render")
     parser.add_argument("--scene", type=str, required=True, help="Path to scene image directory")
     parser.add_argument("--output", type=str, default=None, help="Output directory")

@@ -69,7 +69,7 @@ def generate_leave_one_out_data(cfg: RI3DConfig):
     loo_K_all[:, 0, :] *= s
     loo_K_all[:, 1, :] *= s
 
-    
+
     gt_gpu_loo = []
     for g in gt_images_render:
         g_loo = F.interpolate(
@@ -77,6 +77,11 @@ def generate_leave_one_out_data(cfg: RI3DConfig):
             mode="bilinear", align_corners=False,
         ).squeeze(0).permute(1, 2, 0).to(device)
         gt_gpu_loo.append(g_loo)
+
+    # (N, loo_H, loo_W, 3) backing for K>1 batched-camera training, where
+    # we gather gts via tensor indexing inside the hot loop.
+    gt_loo_stack = torch.stack(gt_gpu_loo)
+    K_views = max(1, int(cfg.loo_views_per_step))
 
     # Three-phase snapshot schedule covering the full "progressively refined"
     # range the paper §4.2 describes:
@@ -125,6 +130,62 @@ def generate_leave_one_out_data(cfg: RI3DConfig):
     for c in per_view_counts:
         per_view_offsets.append(per_view_offsets[-1] + c)
 
+    def _run_phase(model, view_eval_count: int, step_to_idx, snapshot_specs,
+                    desc: str):
+        """Run one LOO phase as K-batched gsplat steps.
+
+        view_eval_count is the total number of single-view supervisions the
+        phase would perform at K=1 (== the original `for step in range(n)`
+        upper bound). With K = cfg.loo_views_per_step, we collapse K
+        view-evaluations into one optimizer step: render K cameras in a
+        single gsplat call, average the L1 loss, do one backward + one
+        Adam step. Same total view-evals, K× fewer optimizer steps and
+        K× larger rasterization launches — the lever for the 5090's
+        kernel-launch-bound 80% utilization.
+
+        snapshot_specs: list of (ve_within_phase, full_tag_string). The
+        view-eval index drives outer-step lookup; the tag is appended
+        verbatim, so callers control the on-disk format.
+        """
+        n_outer = view_eval_count // K_views
+        if n_outer == 0:
+            return
+
+        # Pre-materialize the (n_outer, K) view-index tensor on device once
+        # — Python branching for the schedule is hoisted out of the inner
+        # loop entirely.
+        idx_flat = [step_to_idx(s) for s in range(n_outer * K_views)]
+        idx_grid = torch.tensor(idx_flat, device=device, dtype=torch.long
+                                  ).view(n_outer, K_views)
+
+        # outer_step → list of (ve, tag) snapshots that fire after it.
+        snap_at_outer: dict[int, list] = {}
+        for ve, tag in snapshot_specs:
+            outer = ve // K_views
+            if outer < n_outer:
+                snap_at_outer.setdefault(outer, []).append((ve, tag))
+
+        for outer in tqdm(range(n_outer), desc=desc):
+            idx_t = idx_grid[outer]                       # (K_views,)
+            img = model.render_loss_image(
+                w2c_all[idx_t], loo_K_all[idx_t], loo_H, loo_W,
+            )                                              # (K, loo_H, loo_W, 3)
+            loss = F.l1_loss(img, gt_loo_stack[idx_t])
+            loss.backward()
+            model.optimizer_step()
+
+            snaps = snap_at_outer.get(outer)
+            if snaps is None:
+                continue
+            with torch.no_grad():
+                # Snapshots always at full target res from the held-out cam,
+                # so pair quality is independent of loo_render_scale or K.
+                r = model.render(w2c_lo, K_lo, H, W)
+                snap_img = r["image"].clamp(0, 1).cpu()
+            for _ve, tag in snaps:
+                all_pairs.append((snap_img, clean_cpu))
+                all_tags.append(tag)
+
     for left_out_idx in range(n_images):
         name = Path(image_paths[left_out_idx]).stem
         print(f"\nLeave-one-out: excluding view {left_out_idx} ({name})")
@@ -133,38 +194,29 @@ def generate_leave_one_out_data(cfg: RI3DConfig):
         clean_cpu = gt_images_render[left_out_idx]
         w2c_lo = w2c_all[left_out_idx]
         K_lo = K_all[left_out_idx]
+        n_train = len(train_indices)
 
         # === Blob phase (full init, no strip) ===
-        # Run a short auxiliary 3DGS optimization with the FULL per-pixel init
-        # (held-out's Gaussians kept). Train on N-1 views (held-out excluded
-        # from supervision). Held-out's own Gaussians get no gradient and stay
-        # at per-pixel init → they cover the held-out camera so renders never
-        # have black-bg holes. The other views' Gaussians drift under their
-        # own training, producing splat-blob misalignment at the held-out cam
-        # — the distribution Stage 1's first refresh sees.
+        # Short auxiliary 3DGS optimization with the FULL per-pixel init
+        # (held-out's Gaussians kept). Train on N-1 views; held-out gets no
+        # gradient and stays at per-pixel init → covers held-out camera so
+        # renders never have black-bg holes. Other views' Gaussians drift,
+        # producing splat-blob misalignment at the held-out cam — the
+        # distribution Stage 1's first refresh sees.
         blob_model = GaussianModel(gaussians_init, device)
         blob_model.setup_optimizers(cfg)
-        for step in tqdm(range(blob_max_iter), desc=f"  Blob {left_out_idx}"):
-            idx = train_indices[step % len(train_indices)]
-            result = blob_model.render_for_loss(
-                w2c_all[idx], loo_K_all[idx], loo_H, loo_W,
-                render_mode="RGB",
-            )
-            loss = F.l1_loss(result["image"], gt_gpu_loo[idx])
-            loss.backward()
-            blob_model.optimizer_step()
-
-            if step in blob_steps_set:
-                with torch.no_grad():
-                    r = blob_model.render(w2c_lo, K_lo, H, W)
-                    corrupted = r["image"].clamp(0, 1).cpu()
-                    all_pairs.append((corrupted, clean_cpu))
-                    all_tags.append(f"loo_blob/{left_out_idx}@{step}")
-
+        _run_phase(
+            blob_model,
+            view_eval_count=blob_max_iter,
+            step_to_idx=lambda s: train_indices[s % n_train],
+            snapshot_specs=[(s, f"loo_blob/{left_out_idx}@{s}")
+                            for s in blob_steps],
+            desc=f"  Blob {left_out_idx}",
+        )
         del blob_model
         torch.cuda.empty_cache()
 
-        # === Main LOO (heavy + light, stripped init — paper's leave-one-out) ===
+        # === Main LOO (heavy + light, stripped init — paper's LOO) ===
         lo_start = per_view_offsets[left_out_idx]
         lo_end = per_view_offsets[left_out_idx + 1]
         loo_gaussians = {
@@ -174,45 +226,40 @@ def generate_leave_one_out_data(cfg: RI3DConfig):
         model = GaussianModel(loo_gaussians, device)
         model.setup_optimizers(cfg)
 
-        # Force the first _loo_warmup_iters post-re-add iters to train on
-        # the left-out view itself, so opacity gradients flow into its novel
-        # regions before any snapshot is taken.
+        # First _loo_warmup_iters post-re-add iters train on the left-out
+        # view alone so opacity gradients flow into its novel regions before
+        # any snapshot is taken.
         _loo_warmup_iters = 35
+        _re_add_local = cfg.loo_initial_iters
+        _warmup_end = _re_add_local + _loo_warmup_iters
 
-        for step in tqdm(range(cfg.loo_total_iters), desc=f"  LOO {left_out_idx}"):
+        def _loo_idx(s, _train=train_indices, _all=all_indices,
+                     _re=_re_add_local, _wend=_warmup_end,
+                     _lo=left_out_idx, _nt=n_train, _ni=n_images):
+            if s < _re:
+                return _train[s % _nt]
+            if s < _wend:
+                return _lo
+            return _all[s % _ni]
 
-            if step < cfg.loo_initial_iters:
-                idx = train_indices[step % len(train_indices)]
-            elif step < cfg.loo_initial_iters + _loo_warmup_iters:
-                idx = left_out_idx
-            else:
-                idx = all_indices[step % n_images]
-
-            result = model.render_for_loss(
-                w2c_all[idx], loo_K_all[idx], loo_H, loo_W,
-                render_mode="RGB",
-            )
-            loss = F.l1_loss(result["image"], gt_gpu_loo[idx])
-            loss.backward()
-            model.optimizer_step()
-
-            
-            
-            if step in snapshot_steps:
-                with torch.no_grad():
-                    r = model.render(w2c_lo, K_lo, H, W)
-                    corrupted = r["image"].clamp(0, 1).cpu()
-                    all_pairs.append((corrupted, clean_cpu))
-                    phase = "loo_heavy" if step <= heavy_end else "loo_light"
-                    all_tags.append(f"{phase}/{left_out_idx}@{step}")
+        loo_specs = (
+            [(s, f"loo_heavy/{left_out_idx}@{s}") for s in heavy_steps]
+            + [(s, f"loo_light/{left_out_idx}@{s}") for s in light_steps]
+        )
+        _run_phase(
+            model,
+            view_eval_count=cfg.loo_total_iters,
+            step_to_idx=_loo_idx,
+            snapshot_specs=loo_specs,
+            desc=f"  LOO {left_out_idx}",
+        )
 
         # === Polish phase: subtle-corruption pairs ===
-        # Continue training on ALL N views (held-out included from step 0 of
-        # this phase) to push the held-out view past convergence. Snapshots
-        # taken in this regime have very mild corruption — the held-out's
-        # render at its own pose is close to GT but with subtle drift/blur.
-        # These are the missing "near-clean → identity" pairs that teach the
-        # model to do nothing when the input is already close to clean.
+        # Continue training on ALL N views (held-out included from polish
+        # step 0) to push held-out past convergence. Snapshots are
+        # near-clean: held-out render at its own pose ≈ GT with subtle drift.
+        # These teach the model "do nothing when input is already close to
+        # clean", instead of always doing big edits.
         if cfg.loo_polish_iters > 0 and cfg.loo_polish_n_snapshots > 0:
             polish_start = cfg.loo_total_iters
             polish_end = cfg.loo_total_iters + cfg.loo_polish_iters
@@ -220,26 +267,30 @@ def generate_leave_one_out_data(cfg: RI3DConfig):
                 polish_start, polish_end, cfg.loo_polish_n_snapshots,
                 endpoint=False,
             ).astype(int).tolist()
-            polish_set = set(polish_steps)
             polish_max = max(polish_steps) + 1
 
-            for step in tqdm(range(polish_start, polish_max),
-                              desc=f"  Polish {left_out_idx}"):
-                idx = all_indices[step % n_images]
-                result = model.render_for_loss(
-                    w2c_all[idx], loo_K_all[idx], loo_H, loo_W,
-                    render_mode="RGB",
-                )
-                loss = F.l1_loss(result["image"], gt_gpu_loo[idx])
-                loss.backward()
-                model.optimizer_step()
+            # Same step_to_idx semantics as the all-views section of the main
+            # loop, offset so view-eval `s` corresponds to polish step
+            # `s - polish_start` (which then cycles all_indices).
+            def _polish_idx(s, _all=all_indices, _ni=n_images,
+                            _ps=polish_start):
+                return _all[(s - _ps) % _ni]
 
-                if step in polish_set:
-                    with torch.no_grad():
-                        r = model.render(w2c_lo, K_lo, H, W)
-                        corrupted = r["image"].clamp(0, 1).cpu()
-                        all_pairs.append((corrupted, clean_cpu))
-                        all_tags.append(f"loo_polish/{left_out_idx}@{step}")
+            # Snapshot ve is RELATIVE to the phase start so _run_phase's
+            # `ve // K_views` lookup works; the tag still embeds the
+            # absolute view-eval `s` (matching the on-disk format from
+            # before this rewrite).
+            polish_specs = [(s - polish_start,
+                             f"loo_polish/{left_out_idx}@{s}")
+                            for s in polish_steps]
+            polish_n = polish_max - polish_start
+            _run_phase(
+                model,
+                view_eval_count=polish_n,
+                step_to_idx=lambda s: _polish_idx(s + polish_start),
+                snapshot_specs=polish_specs,
+                desc=f"  Polish {left_out_idx}",
+            )
 
         del model
         torch.cuda.empty_cache()
@@ -337,16 +388,31 @@ def generate_l2o_trail_pairs(cfg: RI3DConfig, all_pairs: list, all_tags: list,
         model = GaussianModel(single_init, device)
         model.setup_optimizers(cfg)
 
+        # Pre-batch view-i tensors once — the training loop renders only
+        # view i, so the unsqueezed (1, 4, 4) / (1, 3, 3) shapes don't
+        # change and can be hoisted out of the hot loop. Same for the GT
+        # tensor.
+        vmat_i = w2c_all[i:i+1]                 # (1, 4, 4)
+        Kmat_i = loo_K_all[i:i+1]               # (1, 3, 3)
+        gt_i = gt_gpu_loo[i]                    # (loo_H, loo_W, 3)
+
+        # All "other" views j ≠ i for the snapshot composite render, batched
+        # so each snapshot fires one rasterization call instead of (n-1).
+        j_indices = [j for j in range(n_src) if j != i]
+        if j_indices:
+            j_idx_t = torch.tensor(j_indices, device=device, dtype=torch.long)
+            vmats_j = w2c_all[j_idx_t]          # (n-1, 4, 4)
+            Kmats_j = K_all[j_idx_t]            # (n-1, 3, 3)
+        else:
+            vmats_j = Kmats_j = None
+
         for step in tqdm(range(max_step), desc=f"  L2O view {i}"):
-            result = model.render_for_loss(
-                w2c_all[i], loo_K_all[i], loo_H, loo_W,
-                render_mode="RGB",
-            )
-            loss = F.l1_loss(result["image"], gt_gpu_loo[i])
+            img = model.render_loss_image(vmat_i, Kmat_i, loo_H, loo_W)
+            loss = F.l1_loss(img, gt_i)
             loss.backward()
             model.optimizer_step()
 
-            if step not in snapshot_set:
+            if step not in snapshot_set or vmats_j is None:
                 continue
 
             with torch.no_grad():
@@ -358,26 +424,27 @@ def generate_l2o_trail_pairs(cfg: RI3DConfig, all_pairs: list, all_tags: list,
                 comp_opacs  = torch.cat([bg_dev["opacities"], model.params["opacities"].detach()], dim=0)
                 comp_colors = torch.cat([bg_dev["colors"],    model.params["colors"].detach()], dim=0)
 
-                for j in range(n_src):
-                    if j == i:
-                        continue
-                    render_colors, _, _ = rasterization(
-                        means=comp_means,
-                        quats=comp_quats,
-                        scales=torch.exp(comp_scales),
-                        opacities=torch.sigmoid(comp_opacs),
-                        colors=comp_colors,
-                        viewmats=w2c_all[j].unsqueeze(0),
-                        Ks=K_all[j].unsqueeze(0),
-                        width=W, height=H,
-                        sh_degree=3,
-                        packed=True,
-                        near_plane=0.01, far_plane=1000.0,
-                        render_mode="RGB",
-                    )
-                    corrupted = render_colors[0, :, :, :3].clamp(0, 1).cpu()
-                    all_pairs.append((corrupted, gt_images_render[j]))
-                    all_tags.append(f"l2o_bg_trail/{i}->{j}@{step}")
+                # One batched rasterization renders ALL j views in a single
+                # gsplat call → 1 kernel launch instead of (n_src - 1).
+                render_colors, _, _ = rasterization(
+                    means=comp_means,
+                    quats=comp_quats,
+                    scales=torch.exp(comp_scales),
+                    opacities=torch.sigmoid(comp_opacs),
+                    colors=comp_colors,
+                    viewmats=vmats_j,
+                    Ks=Kmats_j,
+                    width=W, height=H,
+                    sh_degree=3,
+                    packed=True,
+                    near_plane=0.01, far_plane=1000.0,
+                    render_mode="RGB",
+                )                                    # (n-1, H, W, 3+)
+                imgs_cpu = render_colors[..., :3].clamp(0, 1).cpu()
+
+            for k, j in enumerate(j_indices):
+                all_pairs.append((imgs_cpu[k], gt_images_render[j]))
+                all_tags.append(f"l2o_bg_trail/{i}->{j}@{step}")
 
         del model, bg_dev
         torch.cuda.empty_cache()
@@ -529,9 +596,6 @@ def train_repair_model(cfg: RI3DConfig, shared_components=None):
     unet.to(memory_format=torch.channels_last)
     unet.eval()
 
-    import bitsandbytes as bnb
-    optimizer = bnb.optim.AdamW8bit(controlnet.parameters(), lr=cfg.repair_lr, weight_decay=1e-2)
-
     n_iters = cfg.repair_train_iters
     max_t = noise_scheduler.config.num_train_timesteps
     # Min-SNR-γ weighting (Hang et al. 2023). SD 1.5 is ε-prediction, so the
@@ -540,89 +604,82 @@ def train_repair_model(cfg: RI3DConfig, shared_components=None):
     alphas_cumprod_dev = noise_scheduler.alphas_cumprod.to(device=device, dtype=torch.float32)
     snr_gamma = float(cfg.repair_snr_gamma)
 
-    # bs=1 on 8 GB Turing — bs=2 risks OOM when other processes share the
-    # card (we measured 4.9 GB peak in isolation, but neighbors can take 2 GB+).
-    gpu_mem_gb = torch.cuda.get_device_properties(device).total_memory / (1024 ** 3)
-    batch_size = 1 if gpu_mem_gb >= 16 else 1
-    n_steps = (n_iters + batch_size - 1) // batch_size
-    text_embeds_b = text_embeds.expand(batch_size, -1, -1)
+    # batch_size = 1, hardcoded. Three batching attempts have failed for
+    # this fine-tune; the research is unambiguous about why:
+    #   • Linear LR scaling (lr × bs) diverges. ε-loss variance spans 3
+    #     orders of magnitude across timesteps, so the gradient-noise-scale
+    #     theory's "linear in batch" assumption (Goyal 2017, classification
+    #     SGD) doesn't hold for AdamW on diffusion. Empirically: bs=8 with
+    #     lr=8e-4 gave 0.42 → 0.64 ε-MSE in 300 steps, 0/6 test PASS.
+    #   • Hold-flat LR + n_steps/bs trains the same wall-clock but does bs×
+    #     fewer Adam updates than the paper recipe — that's the
+    #     "less-good repair model" symptom from the prior revert.
+    #   • Hold-flat LR + full n_steps gives a model as good as bs=1 but
+    #     trains bs× longer (10 min at bs=4 on a 5090).
+    # The canonical recipes (lllyasviel/ControlNet, diffusers
+    # train_controlnet.py / train_realfill.py) all hold LR fixed and scale
+    # the *effective* batch via gradient accumulation — that's a stability
+    # tool, not a speedup. There's no batching path that's both fast AND
+    # paper-quality for diffusion FT here. The repair-stage wall-clock win
+    # for big cards comes from LOO data-gen (cfg.loo_views_per_step), where
+    # the math is gsplat's, not diffusion's.
+    batch_size = 1
+    n_steps = n_iters
+    text_embeds_b = text_embeds  # (1, 77, 768) — already the right shape
 
-    # GaussianObject uses no LR scheduler. We add a short linear warmup only
-    # (50 steps) to protect the FP16 + 8-bit-Adam setup from early grad spikes,
-    # then hold lr constant to match GaussianObject's recipe.
+    import bitsandbytes as bnb
+    optimizer = bnb.optim.AdamW8bit(controlnet.parameters(), lr=cfg.repair_lr,
+                                      weight_decay=1e-2)
+
+    # GaussianObject uses no LR scheduler. Short linear warmup (50 steps)
+    # protects the FP16 + 8-bit-Adam setup from early grad spikes, then
+    # holds lr constant to match GaussianObject's recipe.
     warmup_steps = min(50, n_steps // 20)
     def lr_lambda(s):
         return min(1.0, (s + 1) / max(warmup_steps, 1))
     lr_scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
 
-    print(f"Training ControlNet (full fine-tune) for {n_iters} iterations (batch={batch_size}) "
-          f"on {n_pairs} pairs...")
+    print(f"Training ControlNet (full fine-tune): bs={batch_size}, "
+          f"n_steps={n_steps}, lr={cfg.repair_lr:.2e}, pairs={n_pairs}")
     losses = []
-    iter_count = 0
 
     # Pre-draw all pair indices in one weighted draw — faster than per-step
-    # random.choices and enforces the polish_sample_weight exactly.
+    # random.choices and enforces the polish_sample_weight exactly. Total
+    # draws = n_steps × batch_size, which equals (or slightly exceeds at the
+    # ceil rounding) cfg.repair_train_iters — i.e. the paper's total
+    # samples-seen budget.
     sampled_pair_indices = random.choices(
-        range(n_pairs), weights=pair_weights, k=n_iters,
+        range(n_pairs), weights=pair_weights, k=n_steps * batch_size,
     )
     pair_iter = iter(sampled_pair_indices)
 
     for step in tqdm(range(n_steps), desc=f"Repair [{cfg.scene_name}]"):
-        actual_bs = min(batch_size, n_iters - iter_count)
-        if actual_bs <= 0:
-            break
+        idx = next(pair_iter)
+        c_full = pair_corrupted_gpu[idx]
+        cl_full = pair_clean_lat_gpu[idx]
+        _, h, w = c_full.shape
+        x0 = random.randint(0, max(0, (w - 512) // 8)) * 8
+        y0 = random.randint(0, max(0, (h - 512) // 8)) * 8
+        lx, ly = x0 // 8, y0 // 8
 
-        # Build batch (bs>=2 in normal case; bs=1 only for trailing odd step).
-        if actual_bs == 1:
-            idx = next(pair_iter)
-            c_full = pair_corrupted_gpu[idx]
-            cl_full = pair_clean_lat_gpu[idx]
-            _, h, w = c_full.shape
-            x0 = random.randint(0, max(0, (w - 512) // 8)) * 8
-            y0 = random.randint(0, max(0, (h - 512) // 8)) * 8
-            lx, ly = x0 // 8, y0 // 8
-
-            corrupted_b = c_full[:, y0:y0+512, x0:x0+512].unsqueeze(0).contiguous(
-                memory_format=torch.channels_last)
-            clean_lat = cl_full[:, ly:ly+latent_crop, lx:lx+latent_crop].unsqueeze(0)
-            noise_b = torch.randn_like(clean_lat)
-            t_b = torch.randint(0, max_t, (1,), device=device).long()
-            noisy_lat_b = noise_scheduler.add_noise(clean_lat, noise_b, t_b).contiguous(
-                memory_format=torch.channels_last)
-        else:
-            corrupted_crops, noisy_lats, noises, ts = [], [], [], []
-            for _ in range(actual_bs):
-                idx = next(pair_iter)
-                c_full = pair_corrupted_gpu[idx]
-                cl_full = pair_clean_lat_gpu[idx]
-                _, h, w = c_full.shape
-                x0 = random.randint(0, max(0, (w - 512) // 8)) * 8
-                y0 = random.randint(0, max(0, (h - 512) // 8)) * 8
-                lx, ly = x0 // 8, y0 // 8
-                corrupted_crops.append(c_full[:, y0:y0+512, x0:x0+512].unsqueeze(0))
-                cl = cl_full[:, ly:ly+latent_crop, lx:lx+latent_crop].unsqueeze(0)
-                noise = torch.randn_like(cl)
-                t = torch.randint(0, max_t, (1,), device=device).long()
-                noisy_lats.append(noise_scheduler.add_noise(cl, noise, t))
-                noises.append(noise)
-                ts.append(t)
-            corrupted_b = torch.cat(corrupted_crops).contiguous(memory_format=torch.channels_last)
-            noisy_lat_b = torch.cat(noisy_lats).contiguous(memory_format=torch.channels_last)
-            noise_b = torch.cat(noises)
-            t_b = torch.cat(ts)
-
-        step_embeds = text_embeds_b[:actual_bs]
+        corrupted_b = c_full[:, y0:y0+512, x0:x0+512].unsqueeze(0).contiguous(
+            memory_format=torch.channels_last)
+        clean_lat = cl_full[:, ly:ly+latent_crop, lx:lx+latent_crop].unsqueeze(0)
+        noise_b = torch.randn_like(clean_lat)
+        t_b = torch.randint(0, max_t, (1,), device=device).long()
+        noisy_lat_b = noise_scheduler.add_noise(clean_lat, noise_b, t_b).contiguous(
+            memory_format=torch.channels_last)
 
         # No autocast: model + tensors are already fp16. autocast would only
         # add dtype-tracking overhead and selective fp32 upcasts.
         controlnet_output = controlnet(
-            noisy_lat_b, t_b, encoder_hidden_states=step_embeds,
+            noisy_lat_b, t_b, encoder_hidden_states=text_embeds_b,
             controlnet_cond=corrupted_b,
             return_dict=False,
         )
 
         noise_pred = unet(
-            noisy_lat_b, t_b, encoder_hidden_states=step_embeds,
+            noisy_lat_b, t_b, encoder_hidden_states=text_embeds_b,
             down_block_additional_residuals=controlnet_output[0],
             mid_block_additional_residual=controlnet_output[1],
         ).sample
@@ -644,16 +701,15 @@ def train_repair_model(cfg: RI3DConfig, shared_components=None):
         optimizer.zero_grad(set_to_none=True)
         lr_scheduler.step()
 
-        iter_count += actual_bs
         # Log the UNWEIGHTED per-sample MSE — it's the actual ε-prediction
         # quality and stable across timesteps. The Min-SNR-γ w(t) swings ~200×
         # per step just from the random t draw, so plotting the weighted loss
         # hides convergence under sampling noise. Keep w(t) for backward only.
         losses.append(per_sample_mse.mean().detach())
-        if iter_count % 100 < batch_size or step == n_steps - 1:
-            recent_t = torch.stack(losses[-max(1, 100 // batch_size):]).float()
+        if (step + 1) % 100 == 0 or step == n_steps - 1:
+            recent_t = torch.stack(losses[-100:]).float()
             avg_loss = recent_t.mean().item()
-            print(f"  Step ~{min(iter_count, n_iters)}: mse = {avg_loss:.6f}")
+            print(f"  Step {step + 1}: mse = {avg_loss:.6f}")
 
     controlnet.save_pretrained(model_dir / "controlnet")
     print(f"Saved repair model (full ControlNet) to {model_dir}")
@@ -799,6 +855,8 @@ def run_step5(cfg: RI3DConfig, shared_components=None):
 
 
 if __name__ == "__main__":
+    from utils import enable_fast_math
+    enable_fast_math(verbose=True)
     parser = argparse.ArgumentParser(description="Step 5: Train repair model")
     parser.add_argument("--scene", type=str, required=True, help="Path to scene dir (or dataset root)")
     parser.add_argument("--dataset", type=str, default=None, help="Dataset root with all scenes")

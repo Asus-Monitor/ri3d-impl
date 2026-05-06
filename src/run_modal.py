@@ -86,8 +86,11 @@ def _cfg_for(scene: str | None, n_views: str = "3"):
 
 
 def _common_setup():
-    import torch
-    torch.backends.cudnn.benchmark = True
+    import sys
+    if SRC_PATH not in sys.path:
+        sys.path.insert(0, SRC_PATH)
+    from utils import enable_fast_math
+    enable_fast_math(verbose=True)
 
 
 # ─── Per-scene stage functions ────────────────────────────────────────────────

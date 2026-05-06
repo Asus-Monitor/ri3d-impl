@@ -385,6 +385,8 @@ def run_dust3r(cfg: RI3DConfig, model=None):
 
 
 if __name__ == "__main__":
+    from utils import enable_fast_math
+    enable_fast_math(verbose=True)
     parser = argparse.ArgumentParser(description="Step 1: DUSt3R camera + depth estimation")
     parser.add_argument("--scene", type=str, required=True, help="Path to scene image directory")
     parser.add_argument("--output", type=str, default=None, help="Output directory")

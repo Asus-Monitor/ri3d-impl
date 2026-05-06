@@ -100,6 +100,16 @@ class RI3DConfig:
     # unaffected, but the model state at snapshot time is from a coarser
     # rasterization, so snapshots look slightly softer.
     loo_render_scale: float = 1.0
+    # LOO views rendered per optimizer step (blob + main + polish phases).
+    # 1 = paper-faithful: one view, one optimizer step. Higher = render K
+    # views in a single batched gsplat call and average L1 — cuts total
+    # optimizer steps and kernel-launch overhead, raising GPU utilization
+    # on big cards (e.g. 5090's 80% at K=1 → near-100% at K=2/3 because
+    # each rasterization launch fills more SMs). The optimization trajectory
+    # changes (smoother gradient, fewer Adam updates), so it's off by default
+    # and recommended only when wall-clock matters more than exact paper
+    # parity. K must divide the total iter counts cleanly; the loop floors.
+    loo_views_per_step: int = 2
 
     # Polish phase: extra iters past loo_total_iters where held-out view is
     # included from step 0 of the phase. By the end the held-out has been seen

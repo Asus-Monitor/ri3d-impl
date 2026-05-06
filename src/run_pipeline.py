@@ -335,11 +335,8 @@ def run_single_step(step_num: int, cfg: RI3DConfig):
 
 
 def main():
-    import torch
-    # cuDNN benchmark: pick fastest conv algos per input shape. Steps 5 & 7
-    # used to set this themselves; lift to one place so it's always on for
-    # any entry path (single-step, --train, full pipeline).
-    torch.backends.cudnn.benchmark = True
+    from utils import enable_fast_math
+    enable_fast_math(verbose=True)
 
     parser = argparse.ArgumentParser(description="RI3D Pipeline")
     parser.add_argument("--scene", type=str, default=None, help="Path to a single scene directory")
