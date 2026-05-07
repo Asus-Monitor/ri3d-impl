@@ -35,68 +35,6 @@ from gaussian_trainer import GaussianModel
 PROFILE_LOO = os.environ.get("RI3D_PROFILE_LOO", "0") == "1"
 
 
-_LOO_OPTIMIZATION_PROMPT = """\
-=== TASK FOR THE NEXT AI ===
-
-Improve the LOO data-generation throughput in src/step5_repair_model.py.
-Hot loops: `_run_phase` (~line 187) and `generate_l2o_trail_pairs`.
-
-Goal: push GPU utilization on every phase to ~100% sustained. Eliminate
-sync stalls, eliminate Python overhead in the inner step, keep tensors
-contiguous, and exploit cache locality. Numbers measured at K_views=3
-on a 5090 with the current code (loo_render_scale=0.7):
-   blob ~80% | main_loo ~60% | polish ~40% | l2o ~26% (with streams).
-
-Hard constraints (do not violate without explicit user approval):
-  - Bit-equivalent output: same training pairs, same tags, same ordering.
-  - Paper-spec iter counts in config.py (loo_total_iters, loo_initial_iters,
-    loo_polish_iters, repair_l2o_max_iters …) — do NOT reduce.
-  - K_views=3, loo_render_scale=0.7 are user-fixed.
-  - Phase semantics in step5_repair_model.py comments must hold.
-  - Don't switch full ControlNet fine-tune to LoRA; user wants full FT.
-  - Don't activate venvs to sanity-check; ast-parse with system python.
-  - Pipeline runs in docker — don't poke host site-packages.
-
-Already tried, do NOT re-try (regressed):
-  - 8-bit Adam swap on 3DGS optimizer (use bnb.AdamW8bit only on ControlNet)
-  - CUDA streams across LOOs for blob/main/polish (memory-bandwidth contention)
-  - Merging blob+main+polish into one _run_phase call
-
-Already in code, keep:
-  - sh_degree=0 + DC-only colors slice (gaussians_init_dc)
-  - K-batched cameras (K=3)
-  - bnb.AdamW8bit on ControlNet stage only
-  - Streams concurrent for L2O (gave ~16%->26% util)
-
-Workflow (do this in order):
-  1. Read every section of this report.
-  2. Classify each phase's bottleneck from its profile section:
-     bandwidth-bound | launch-bound | sync-bound | python-bound | allocator-bound.
-  3. Pick ONE phase, make ONE change targeting its bottleneck.
-  4. Re-run with RI3D_PROFILE_LOO=1 to verify wall-clock + util change.
-  5. Repeat. Do NOT stack speculative changes.
-
-Priority levers (preserve bit-equivalence):
-  1. Kill every D->H sync per iter (.item, .cpu, fancy-index of host tensor,
-     branch on tensor value). Profile reports `sync-event count per iter` —
-     if it's >0, fix that first.
-  2. Hoist loop-invariant Python work out of the inner step.
-  3. Eliminate allocator pressure: in-place ops, reused buffers, no
-     `torch.cuda.empty_cache()` inside hot loops, preallocate scratch.
-  4. Make tensor layouts contiguous along access axes; avoid scatter/gather
-     where slicing or pre-batching would do.
-  5. If launch-bound: try CUDA Graphs or torch.compile(mode="reduce-overhead")
-     on the inner step. Verify gsplat captures cleanly (it allocates dynamic
-     intermediates with packed=True; may need packed=False if capturing).
-
-Don't bother (won't move the needle here):
-  - Tweaking SH degree (already 0 in hot loop)
-  - K_views (user-fixed)
-  - Render scale (user-fixed)
-  - Gaussian count (paper-spec init)
-"""
-
-
 def _profile_inner_loop(phase_name: str, model, w2c_all_dev, K_all_dev,
                           gt_stack_dev, idx_grid, H: int, W: int,
                           K_views: int, lines: list,
@@ -332,7 +270,7 @@ def generate_leave_one_out_data(cfg: RI3DConfig):
     if PROFILE_LOO:
         # Profiling mode: run a SHORT slice of each phase, write a single
         # text report, then exit. Replaces the full data-gen this run only.
-        report = [_LOO_OPTIMIZATION_PROMPT]
+        report = []
         report.append("")
         report.append("=== ENVIRONMENT ===")
         report.append(f"scene: {cfg.scene_name}")
