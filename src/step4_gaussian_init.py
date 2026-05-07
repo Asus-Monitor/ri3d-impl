@@ -22,7 +22,7 @@ import matplotlib.pyplot as plt
 import torch.nn.functional as F
 
 from config import RI3DConfig
-from gaussian_trainer import rgb_to_sh_coefs
+from gaussian_trainer import rasterize, rgb_to_sh_coefs
 from utils import compute_render_hw, scale_intrinsics
 
 
@@ -375,8 +375,6 @@ def init_gaussians(cfg: RI3DConfig):
 
 def render_initial_views(cfg: RI3DConfig):
     """Render initial views to verify Gaussian initialization."""
-    from gsplat import rasterization
-
     out_dir = cfg.scene_output_dir()
     render_dir = out_dir / "init_renders"
     render_dir.mkdir(parents=True, exist_ok=True)
@@ -389,12 +387,10 @@ def render_initial_views(cfg: RI3DConfig):
     intrinsics = torch.load(out_dir / "dust3r_intrinsics.pt", weights_only=True).float().to(device)
     image_paths = cfg.load_image_paths()
 
-    # Move to device
-    means = gaussians["means"].float().to(device)
-    scales = torch.exp(gaussians["scales"].float().to(device))
-    quats = gaussians["quats"].float().to(device)
-    opacities = torch.sigmoid(gaussians["opacities"].float().to(device))
-    colors = gaussians["colors"].float().to(device)
+    # Move to device. rasterize() applies exp/sigmoid internally, so we
+    # pass the raw (log-scale, logit-opacity) tensors through unchanged.
+    gaussians_dev = {k: v.float().to(device) for k, v in gaussians.items()}
+    means = gaussians_dev["means"]
 
     # Get render resolution from depth map
     fused_depth = torch.load(out_dir / "fused_depths" / "fused_depth_000.pt", weights_only=True)
@@ -409,12 +405,8 @@ def render_initial_views(cfg: RI3DConfig):
         K = intrinsics[i].unsqueeze(0)                   # (1, 3, 3)
 
         with torch.no_grad():
-            render_colors, render_alphas, _ = rasterization(
-                means=means, quats=quats, scales=scales,
-                opacities=opacities, colors=colors,
-                viewmats=w2c, Ks=K, width=W, height=H,
-                sh_degree=3, packed=True,
-                near_plane=0.01, far_plane=1000.0,
+            render_colors, render_alphas, _ = rasterize(
+                gaussians_dev, w2c, K, W, H,
             )
 
         img = render_colors[0].clamp(0, 1).cpu().numpy()
@@ -460,12 +452,8 @@ def render_initial_views(cfg: RI3DConfig):
         K = K_avg.unsqueeze(0)
 
         with torch.no_grad():
-            render_colors, render_alphas, _ = rasterization(
-                means=means, quats=quats, scales=scales,
-                opacities=opacities, colors=colors,
-                viewmats=w2c, Ks=K, width=W, height=H,
-                sh_degree=3, packed=True,
-                near_plane=0.01, far_plane=1000.0,
+            render_colors, render_alphas, _ = rasterize(
+                gaussians_dev, w2c, K, W, H,
             )
 
         img = render_colors[0].clamp(0, 1).cpu().numpy()

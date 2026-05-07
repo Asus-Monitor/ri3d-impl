@@ -13,6 +13,7 @@ Outputs:
   - outputs/<scene>/repair_model/          fine-tuned ControlNet weights
 """
 import argparse
+import os
 import random
 from pathlib import Path
 import numpy as np
@@ -28,10 +29,195 @@ from config import RI3DConfig
 from gaussian_trainer import GaussianModel
 
 
+# Set RI3D_PROFILE_LOO=1 to skip full data generation and instead emit a
+# text-only profiling report at outputs/<scene>/loo_profile.txt. The report
+# self-contains a brief for the optimizing AI plus per-phase numbers.
+PROFILE_LOO = os.environ.get("RI3D_PROFILE_LOO", "0") == "1"
+
+
+_LOO_OPTIMIZATION_PROMPT = """\
+=== TASK FOR THE NEXT AI ===
+
+Improve the LOO data-generation throughput in src/step5_repair_model.py.
+Hot loops: `_run_phase` (~line 187) and `generate_l2o_trail_pairs`.
+
+Goal: push GPU utilization on every phase to ~100% sustained. Eliminate
+sync stalls, eliminate Python overhead in the inner step, keep tensors
+contiguous, and exploit cache locality. Numbers measured at K_views=3
+on a 5090 with the current code (loo_render_scale=0.7):
+   blob ~80% | main_loo ~60% | polish ~40% | l2o ~26% (with streams).
+
+Hard constraints (do not violate without explicit user approval):
+  - Bit-equivalent output: same training pairs, same tags, same ordering.
+  - Paper-spec iter counts in config.py (loo_total_iters, loo_initial_iters,
+    loo_polish_iters, repair_l2o_max_iters …) — do NOT reduce.
+  - K_views=3, loo_render_scale=0.7 are user-fixed.
+  - Phase semantics in step5_repair_model.py comments must hold.
+  - Don't switch full ControlNet fine-tune to LoRA; user wants full FT.
+  - Don't activate venvs to sanity-check; ast-parse with system python.
+  - Pipeline runs in docker — don't poke host site-packages.
+
+Already tried, do NOT re-try (regressed):
+  - 8-bit Adam swap on 3DGS optimizer (use bnb.AdamW8bit only on ControlNet)
+  - CUDA streams across LOOs for blob/main/polish (memory-bandwidth contention)
+  - Merging blob+main+polish into one _run_phase call
+
+Already in code, keep:
+  - sh_degree=0 + DC-only colors slice (gaussians_init_dc)
+  - K-batched cameras (K=3)
+  - bnb.AdamW8bit on ControlNet stage only
+  - Streams concurrent for L2O (gave ~16%->26% util)
+
+Workflow (do this in order):
+  1. Read every section of this report.
+  2. Classify each phase's bottleneck from its profile section:
+     bandwidth-bound | launch-bound | sync-bound | python-bound | allocator-bound.
+  3. Pick ONE phase, make ONE change targeting its bottleneck.
+  4. Re-run with RI3D_PROFILE_LOO=1 to verify wall-clock + util change.
+  5. Repeat. Do NOT stack speculative changes.
+
+Priority levers (preserve bit-equivalence):
+  1. Kill every D->H sync per iter (.item, .cpu, fancy-index of host tensor,
+     branch on tensor value). Profile reports `sync-event count per iter` —
+     if it's >0, fix that first.
+  2. Hoist loop-invariant Python work out of the inner step.
+  3. Eliminate allocator pressure: in-place ops, reused buffers, no
+     `torch.cuda.empty_cache()` inside hot loops, preallocate scratch.
+  4. Make tensor layouts contiguous along access axes; avoid scatter/gather
+     where slicing or pre-batching would do.
+  5. If launch-bound: try CUDA Graphs or torch.compile(mode="reduce-overhead")
+     on the inner step. Verify gsplat captures cleanly (it allocates dynamic
+     intermediates with packed=True; may need packed=False if capturing).
+
+Don't bother (won't move the needle here):
+  - Tweaking SH degree (already 0 in hot loop)
+  - K_views (user-fixed)
+  - Render scale (user-fixed)
+  - Gaussian count (paper-spec init)
+"""
+
+
+def _profile_inner_loop(phase_name: str, model, w2c_all_dev, K_all_dev,
+                          gt_stack_dev, idx_grid, H: int, W: int,
+                          K_views: int, lines: list,
+                          n_warmup: int = 25, n_profile: int = 100) -> None:
+    """Profile n_profile iterations of the LOO inner step and append a
+    text-only section to `lines`.
+
+    Captures per-iter wall clock (CUDA events), torch op-level time
+    (torch.profiler), Python hotspots (cProfile), and a sync-event count
+    that flags D->H stalls. No images, no tensorboard — pure text so the
+    output file can be fed back into a model context.
+    """
+    from torch.profiler import profile, ProfilerActivity
+    import cProfile
+    import pstats
+    import io
+
+    n_total = idx_grid.shape[0]
+    if n_total < n_warmup + n_profile:
+        n_warmup = max(1, min(n_warmup, n_total // 4))
+        n_profile = max(1, n_total - n_warmup)
+
+    # Warmup: lets the caching allocator settle and any JIT-compiled gsplat
+    # kernels finish so we don't profile compile time.
+    for outer in range(n_warmup):
+        idx_t = idx_grid[outer]
+        img = model.render_loss_image(
+            w2c_all_dev[idx_t], K_all_dev[idx_t], H, W, sh_degree=0,
+        )
+        loss = F.l1_loss(img, gt_stack_dev[idx_t])
+        loss.backward()
+        model.optimizer_step()
+    torch.cuda.synchronize()
+
+    # Per-iter timing via CUDA events (no host sync until elapsed_time).
+    starts = [torch.cuda.Event(enable_timing=True) for _ in range(n_profile)]
+    ends = [torch.cuda.Event(enable_timing=True) for _ in range(n_profile)]
+
+    py_prof = cProfile.Profile()
+    py_prof.enable()
+    # acc_events=True: silences torch's "events cleared at end of cycle"
+    # warning. We have a single cycle (no schedule), so this is just
+    # required for key_averages() to see all recorded events.
+    with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA],
+                  record_shapes=False, with_stack=False,
+                  acc_events=True) as prof:
+        for k in range(n_profile):
+            outer = n_warmup + k
+            starts[k].record()
+            idx_t = idx_grid[outer]
+            img = model.render_loss_image(
+                w2c_all_dev[idx_t], K_all_dev[idx_t], H, W, sh_degree=0,
+            )
+            loss = F.l1_loss(img, gt_stack_dev[idx_t])
+            loss.backward()
+            model.optimizer_step()
+            ends[k].record()
+    py_prof.disable()
+    torch.cuda.synchronize()
+
+    per_iter_ms = sorted(s.elapsed_time(e) for s, e in zip(starts, ends))
+    n = len(per_iter_ms)
+    mean_ms = sum(per_iter_ms) / n
+    p50 = per_iter_ms[n // 2]
+    p95 = per_iter_ms[min(int(n * 0.95), n - 1)]
+    p99 = per_iter_ms[min(int(n * 0.99), n - 1)]
+
+    n_param_values = sum(p.numel() for p in model.params.values())
+    n_splats = model.params["means"].shape[0]
+
+    # Sync-event hunting: any of these in the inner loop = D->H stall.
+    # Track by-key so the report names the actual offenders, not just a sum
+    # (a "9.01/iter" number tells you nothing about what to fix next).
+    sync_keys = (
+        "cudaDeviceSynchronize", "cudaStreamSynchronize",
+        "cudaMemcpy", "_local_scalar_dense", "aten::item",
+    )
+    sync_breakdown: list[tuple[str, int]] = []
+    sync_count = 0
+    for ev in prof.key_averages():
+        if any(k in ev.key for k in sync_keys):
+            sync_count += ev.count
+            sync_breakdown.append((ev.key, ev.count))
+    sync_breakdown.sort(key=lambda x: -x[1])
+    sync_per_iter = sync_count / max(n_profile, 1)
+
+    lines.append("")
+    lines.append(f"=== PHASE: {phase_name} ===")
+    lines.append(f"profiled iters: {n_profile} (after {n_warmup} warmup)")
+    lines.append(f"splats N: {n_splats:,} | total param values: {n_param_values:,}")
+    lines.append(f"render: {H}x{W} | K_views: {K_views}")
+    lines.append(f"per-iter ms: mean={mean_ms:.3f} p50={p50:.3f} "
+                 f"p95={p95:.3f} p99={p99:.3f}")
+    lines.append(f"throughput: {1000.0 / mean_ms:.1f} iter/s")
+    lines.append(f"sync-event count per iter: {sync_per_iter:.2f}  "
+                 f"(D->H copies/item/sync — should be 0)")
+    if sync_breakdown:
+        lines.append("sync-event breakdown (event_name: total_count, per_iter):")
+        for key, cnt in sync_breakdown:
+            lines.append(f"  {key}: {cnt} total, {cnt / max(n_profile, 1):.2f}/iter")
+    lines.append("")
+    lines.append("--- top 25 ops by SELF CUDA time ---")
+    lines.append(prof.key_averages().table(
+        sort_by="self_cuda_time_total", row_limit=25,
+        top_level_events_only=False,
+    ))
+    lines.append("")
+    lines.append("--- top 25 ops by SELF CPU time ---")
+    lines.append(prof.key_averages().table(
+        sort_by="self_cpu_time_total", row_limit=25,
+        top_level_events_only=False,
+    ))
+    lines.append("")
+    lines.append("--- top 25 PYTHON funcs by tottime (cProfile) ---")
+    s = io.StringIO()
+    pstats.Stats(py_prof, stream=s).sort_stats("tottime").print_stats(25)
+    lines.append(s.getvalue())
+
+
 def generate_leave_one_out_data(cfg: RI3DConfig):
     """Generate corrupted/clean image pairs for a single scene using leave-one-out."""
-    from gsplat import rasterization
-
     out_dir = cfg.scene_output_dir()
     data_dir = out_dir / "repair_training_data"
     data_dir.mkdir(parents=True, exist_ok=True)
@@ -142,6 +328,128 @@ def generate_leave_one_out_data(cfg: RI3DConfig):
         **gaussians_init,
         "colors": gaussians_init["colors"][:, :1, :].contiguous(),
     }
+
+    if PROFILE_LOO:
+        # Profiling mode: run a SHORT slice of each phase, write a single
+        # text report, then exit. Replaces the full data-gen this run only.
+        report = [_LOO_OPTIMIZATION_PROMPT]
+        report.append("")
+        report.append("=== ENVIRONMENT ===")
+        report.append(f"scene: {cfg.scene_name}")
+        if torch.cuda.is_available():
+            props = torch.cuda.get_device_properties(0)
+            report.append(f"device: {torch.cuda.get_device_name(0)} "
+                          f"(SM {props.major}.{props.minor}, "
+                          f"{props.total_memory / 1e9:.1f} GB VRAM)")
+        report.append(f"torch: {torch.__version__} | cuda: "
+                      f"{torch.version.cuda}")
+        report.append(f"K_views: {K_views} | loo_render_scale: "
+                      f"{cfg.loo_render_scale} (loo={loo_H}x{loo_W}, "
+                      f"full={H}x{W})")
+        report.append(f"loo_initial_iters: {cfg.loo_initial_iters} | "
+                      f"loo_total_iters: {cfg.loo_total_iters} | "
+                      f"loo_polish_iters: {cfg.loo_polish_iters}")
+        report.append(f"n_images: {n_images} | "
+                      f"per_view_counts: {per_view_counts}")
+
+        # Phase 1: blob — full init (~1.5M splats), train_indices for left=0.
+        train_indices_0 = [j for j in range(n_images) if j != 0]
+        n_train_0 = len(train_indices_0)
+        n_iters_blob = 125
+        idx_blob = torch.tensor(
+            [train_indices_0[s % n_train_0]
+             for s in range(n_iters_blob * K_views)],
+            device=device, dtype=torch.long,
+        ).view(n_iters_blob, K_views)
+        blob_model = GaussianModel(gaussians_init_dc, device)
+        blob_model.setup_optimizers(cfg)
+        _profile_inner_loop(
+            "blob (full init, N-1 train cycle)",
+            blob_model, w2c_all, loo_K_all, gt_loo_stack,
+            idx_blob, loo_H, loo_W, K_views, report,
+        )
+        del blob_model
+        torch.cuda.empty_cache()
+
+        # Phase 2/3: main_loo + polish — stripped init, all-views regime.
+        # Profile post-warmup steady state (the regime that dominates wall
+        # clock). Polish reuses the model so its profile section captures
+        # the same workload at a "more converged" gradient state.
+        lo_start = per_view_offsets[0]
+        lo_end = per_view_offsets[1]
+        loo_gaussians_0 = {
+            k: torch.cat([v[:lo_start], v[lo_end:]], dim=0)
+            for k, v in gaussians_init_dc.items()
+        }
+        main_model = GaussianModel(loo_gaussians_0, device)
+        main_model.setup_optimizers(cfg)
+        n_iters_main = 125
+        idx_main = torch.tensor(
+            [all_indices[s % n_images]
+             for s in range(n_iters_main * K_views)],
+            device=device, dtype=torch.long,
+        ).view(n_iters_main, K_views)
+        _profile_inner_loop(
+            "main_loo (stripped, all-views post-warmup)",
+            main_model, w2c_all, loo_K_all, gt_loo_stack,
+            idx_main, loo_H, loo_W, K_views, report,
+        )
+        _profile_inner_loop(
+            "polish (same model, ~more converged)",
+            main_model, w2c_all, loo_K_all, gt_loo_stack,
+            idx_main, loo_H, loo_W, K_views, report,
+        )
+        del main_model
+        torch.cuda.empty_cache()
+
+        # Phase 4: L2O — single-view-i slice, K=1, sequential (no streams).
+        # The actual code wraps this in 3-way streams; profile single-instance
+        # so the next AI sees per-iter cost without stream interleave.
+        single_init_0 = {
+            k: v[per_view_offsets[0]:per_view_offsets[1]]
+            for k, v in gaussians_init_dc.items()
+        }
+        l2o_model = GaussianModel(single_init_0, device)
+        l2o_model.setup_optimizers(cfg)
+        n_iters_l2o = 125
+        idx_l2o = torch.zeros(
+            (n_iters_l2o, 1), device=device, dtype=torch.long,
+        )
+        _profile_inner_loop(
+            "l2o (single view i, K=1, sequential — actual run uses 3 streams)",
+            l2o_model, w2c_all, loo_K_all, gt_loo_stack,
+            idx_l2o, loo_H, loo_W, 1, report,
+        )
+        del l2o_model
+        torch.cuda.empty_cache()
+
+        # Allocator stats: high alloc retries / fragmentation = allocator
+        # pressure inside the hot loops (a fixable bottleneck class).
+        stats = torch.cuda.memory_stats()
+        report.append("")
+        report.append("=== ALLOCATOR STATS (post-profile) ===")
+        report.append(f"peak active alloc:   "
+                      f"{stats.get('active_bytes.all.peak', 0) / 1e6:.1f} MB")
+        report.append(f"peak reserved:       "
+                      f"{stats.get('reserved_bytes.all.peak', 0) / 1e6:.1f} MB")
+        report.append(f"alloc retries:       "
+                      f"{stats.get('num_alloc_retries', 0)}")
+        report.append(f"oom events:          "
+                      f"{stats.get('num_ooms', 0)}")
+        report.append(f"all-time allocs:     "
+                      f"{stats.get('allocation.all.allocated', 0)}")
+        report.append(f"all-time freed:      "
+                      f"{stats.get('allocation.all.freed', 0)}")
+
+        report.append("")
+        report.append("=== END OF REPORT ===")
+
+        out_path = data_dir / "loo_profile.txt"
+        out_path.write_text("\n".join(report))
+        print(f"\n[RI3D_PROFILE_LOO=1] wrote LOO profile to {out_path}")
+        print(f"[RI3D_PROFILE_LOO=1] skipping full data generation. "
+              f"Unset the env var to run the real pipeline.")
+        return []
 
     def _run_phase(model, view_eval_count: int, step_to_idx, snapshot_specs,
                     desc: str):
@@ -373,8 +681,7 @@ def generate_l2o_trail_pairs(cfg: RI3DConfig, all_pairs: list, all_tags: list,
 
     Pairs are appended to `all_pairs` in place.
     """
-    from gsplat import rasterization
-    from gaussian_trainer import GaussianModel
+    from gaussian_trainer import GaussianModel, rasterize
 
     device = cfg.device
     n_src = len(gt_gpu_loo)
@@ -414,9 +721,13 @@ def generate_l2o_trail_pairs(cfg: RI3DConfig, all_pairs: list, all_tags: list,
         # view i, so the unsqueezed (1, 4, 4) / (1, 3, 3) shapes don't
         # change and can be hoisted out of the hot loop. Same for the GT
         # tensor.
+        # gt_i carries a leading batch dim to match render_loss_image's
+        # (1, H, W, 3) output exactly — without it F.l1_loss broadcasts
+        # (H, W, 3) → (1, H, W, 3) every iter and emits a UserWarning.
+        # The math is identical either way (mean over the same numel).
         vmat_i = w2c_all[i:i+1]                 # (1, 4, 4)
         Kmat_i = loo_K_all[i:i+1]               # (1, 3, 3)
-        gt_i = gt_gpu_loo[i]                    # (loo_H, loo_W, 3)
+        gt_i = gt_gpu_loo[i].unsqueeze(0)       # (1, loo_H, loo_W, 3)
 
         # All "other" views j ≠ i for the snapshot composite render, batched
         # so each snapshot fires one rasterization call instead of (n-1).
@@ -440,12 +751,12 @@ def generate_l2o_trail_pairs(cfg: RI3DConfig, all_pairs: list, all_tags: list,
 
             with torch.no_grad():
                 # Composite raw params (concat along dim=0). Exp/sigmoid is
-                # applied here to mirror GaussianModel.render's convention.
-                comp_means  = torch.cat([bg_dev["means"],     model.params["means"].detach()], dim=0)
-                comp_quats  = torch.cat([bg_dev["quats"],     model.params["quats"].detach()], dim=0)
-                comp_scales = torch.cat([bg_dev["scales"],    model.params["scales"].detach()], dim=0)
-                comp_opacs  = torch.cat([bg_dev["opacities"], model.params["opacities"].detach()], dim=0)
-                comp_colors = torch.cat([bg_dev["colors"],    model.params["colors"].detach()], dim=0)
+                # applied inside rasterize() to mirror GaussianModel.render's
+                # convention.
+                comp_params = {
+                    k: torch.cat([bg_dev[k], model.params[k].detach()], dim=0)
+                    for k in ("means", "quats", "scales", "opacities", "colors")
+                }
 
                 # One batched rasterization renders ALL j views in a single
                 # gsplat call → 1 kernel launch instead of (n_src - 1).
@@ -453,18 +764,9 @@ def generate_l2o_trail_pairs(cfg: RI3DConfig, all_pairs: list, all_tags: list,
                 # trained slice was supervised via render_loss_image with
                 # sh_degree=0, so higher-order SH coefs are exactly zero on
                 # both — degree 0 here is bit-identical to degree 3.
-                render_colors, _, _ = rasterization(
-                    means=comp_means,
-                    quats=comp_quats,
-                    scales=torch.exp(comp_scales),
-                    opacities=torch.sigmoid(comp_opacs),
-                    colors=comp_colors,
-                    viewmats=vmats_j,
-                    Ks=Kmats_j,
-                    width=W, height=H,
+                render_colors, _, _ = rasterize(
+                    comp_params, vmats_j, Kmats_j, W, H,
                     sh_degree=0,
-                    packed=True,
-                    near_plane=0.01, far_plane=1000.0,
                     render_mode="RGB",
                 )                                    # (n-1, H, W, 3+)
                 imgs_cpu = render_colors[..., :3].clamp(0, 1).cpu()

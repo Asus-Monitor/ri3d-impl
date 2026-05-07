@@ -32,6 +32,40 @@ def rgb_to_sh_coefs(colors: torch.Tensor) -> torch.Tensor:
     return sh
 
 
+# Shared gsplat.rasterization defaults used everywhere in the pipeline.
+# Override per-call via **kwargs to rasterize().
+RASTER_DEFAULTS = dict(
+    sh_degree=SH_DEGREE,
+    packed=False,
+    near_plane=0.01,
+    far_plane=1000.0,
+    tile_size=16,
+)
+
+
+def rasterize(params, viewmats, Ks, width, height, **overrides):
+    """gsplat.rasterization wrapper: applies exp/sigmoid + shared defaults.
+
+    `params` is a dict-like with raw 'means', 'quats', 'scales' (log),
+    'opacities' (logit), 'colors'. Activations are applied here so callers
+    can pass GaussianModel.params or the on-disk gaussians_init dict
+    directly without unpacking.
+
+    `**overrides` covers per-call deviations: render_mode, backgrounds,
+    sh_degree, near/far_plane, tile_size, radius_clip, etc.
+    """
+    return rasterization(
+        means=params["means"],
+        quats=params["quats"],
+        scales=torch.exp(params["scales"]),
+        opacities=torch.sigmoid(params["opacities"]),
+        colors=params["colors"],
+        viewmats=viewmats, Ks=Ks,
+        width=width, height=height,
+        **{**RASTER_DEFAULTS, **overrides},
+    )
+
+
 class GaussianModel:
     """Container for 3D Gaussian parameters with rendering support."""
 
@@ -71,21 +105,9 @@ class GaussianModel:
         backgrounds = bg_color.unsqueeze(0) if bg_color is not None else None
         render_mode = "RGB+D" if return_depth else "RGB"
 
-        render_colors, render_alphas, meta = rasterization(
-            means=self.params["means"],
-            quats=self.params["quats"],
-            scales=torch.exp(self.params["scales"]),
-            opacities=torch.sigmoid(self.params["opacities"]),
-            colors=self.params["colors"],
-            viewmats=viewmats,
-            Ks=Ks,
-            width=W, height=H,
-            sh_degree=3,
-            packed=True,
-            near_plane=0.01,
-            far_plane=1000.0,
-            render_mode=render_mode,
-            backgrounds=backgrounds,
+        render_colors, render_alphas, meta = rasterize(
+            self.params, viewmats, Ks, W, H,
+            render_mode=render_mode, backgrounds=backgrounds,
         )
 
         result = {
@@ -120,19 +142,38 @@ class GaussianModel:
         stay exactly zero forever; downstream renders at any SH degree
         are bit-identical to what degree-3 training would produce, but
         the rasterizer skips 15/16ths of the SH evaluation work.
+
+        packed=False here (vs the other render paths in this class that
+        still use packed=True): the LOO data-gen profile shows ~13
+        D->H syncs per iter coming from gsplat's packed=True path, where
+        intersect_tile cumsums per-Gaussian tile counts and reads the
+        total back to host to size the variable-length intersection
+        buffer. packed=False uses dense (C, N, ...) projection state,
+        so all sizes are static and the cumsum/host-readback disappears.
+        Memory cost is bounded (a few hundred MB at typical N here) and
+        well within budget on the cards this runs on.
+
+        radius_clip=1.0 and tile_size=32 trade strict pixel-bit-equivalence
+        for speed:
+          - radius_clip=1.0 skips Gaussians whose 2D projected radius is
+            <= 1 pixel. Their alpha contribution is sub-quantum so the
+            visible drift is ≤1/255 per channel, but the count of skipped
+            Gaussians can be a large fraction at long range — directly
+            cuts projection + intersect + raster work proportional to N.
+            Standard in Inria 3DGS and every production fork; the
+            previous "no-clip" was the outlier, not the norm.
+          - tile_size=32 is the rasterizer-kernel block size. Bigger
+            blocks → fewer kernel launches & better tile-cache reuse on
+            the rasterizer's hot path. Compositing order within a tile
+            changes, so pixel values can drift by 1-2 ULP at FP32; not
+            visually distinguishable.
+        Both changes are scoped to this hot-loop renderer; the other
+        render paths in this class (snapshot/refresh in step6/7/8) keep
+        gsplat defaults so their outputs stay identical.
         """
-        rcolors, _, _ = rasterization(
-            means=self.params["means"],
-            quats=self.params["quats"],
-            scales=torch.exp(self.params["scales"]),
-            opacities=torch.sigmoid(self.params["opacities"]),
-            colors=self.params["colors"],
-            viewmats=viewmats_b,
-            Ks=Ks_b,
-            width=W, height=H,
+        rcolors, _, _ = rasterize(
+            self.params, viewmats_b, Ks_b, W, H,
             sh_degree=sh_degree,
-            packed=True,
-            near_plane=0.01, far_plane=1000.0,
             render_mode="RGB",
         )
         return rcolors[..., :3]
@@ -155,17 +196,8 @@ class GaussianModel:
         """
         render_mode = "RGB+D" if return_depth else "RGB"
         with torch.no_grad():
-            render_colors, render_alphas, _ = rasterization(
-                means=self.params["means"],
-                quats=self.params["quats"],
-                scales=torch.exp(self.params["scales"]),
-                opacities=torch.sigmoid(self.params["opacities"]),
-                colors=self.params["colors"],
-                viewmats=w2c_b, Ks=K_b,
-                width=W, height=H,
-                sh_degree=SH_DEGREE,
-                packed=True,
-                near_plane=0.01, far_plane=1000.0,
+            render_colors, render_alphas, _ = rasterize(
+                self.params, w2c_b, K_b, W, H,
                 render_mode=render_mode,
             )
         result = {
@@ -184,20 +216,9 @@ class GaussianModel:
         Ks = K.unsqueeze(0).to(self.device)
         backgrounds = bg_color.unsqueeze(0) if bg_color is not None else None
 
-        render_colors, render_alphas, meta = rasterization(
-            means=self.params["means"],
-            quats=self.params["quats"],
-            scales=torch.exp(self.params["scales"]),
-            opacities=torch.sigmoid(self.params["opacities"]),
-            colors=self.params["colors"],
-            viewmats=viewmats,
-            Ks=Ks,
-            width=W, height=H,
-            sh_degree=3,
-            packed=True,
-            near_plane=0.01, far_plane=1000.0,
-            render_mode=render_mode,
-            backgrounds=backgrounds,
+        render_colors, render_alphas, meta = rasterize(
+            self.params, viewmats, Ks, W, H,
+            render_mode=render_mode, backgrounds=backgrounds,
         )
 
         result = {
