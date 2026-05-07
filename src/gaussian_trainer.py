@@ -99,7 +99,8 @@ class GaussianModel:
         return result
 
     def render_loss_image(self, viewmats_b: torch.Tensor, Ks_b: torch.Tensor,
-                            H: int, W: int) -> torch.Tensor:
+                            H: int, W: int,
+                            sh_degree: int = SH_DEGREE) -> torch.Tensor:
         """Tight RGB-only render for hot training loops. Returns (C, H, W, 3).
 
         Caller passes already-batched `(C, 4, 4)` viewmats and `(C, 3, 3)` Ks
@@ -111,6 +112,14 @@ class GaussianModel:
 
         C > 1 is supported: gsplat batches the rasterization in one kernel
         call, which is the actual lever for GPU utilization on big cards.
+
+        sh_degree: defaults to SH_DEGREE (3) for general use. Pass 0 for
+        the LOO data-gen inner loop — init writes only the DC coef
+        (`rgb_to_sh_coefs`), so higher-order coefs start at zero. With
+        sh_degree=0 only DC receives gradient, so the higher-order coefs
+        stay exactly zero forever; downstream renders at any SH degree
+        are bit-identical to what degree-3 training would produce, but
+        the rasterizer skips 15/16ths of the SH evaluation work.
         """
         rcolors, _, _ = rasterization(
             means=self.params["means"],
@@ -121,7 +130,7 @@ class GaussianModel:
             viewmats=viewmats_b,
             Ks=Ks_b,
             width=W, height=H,
-            sh_degree=SH_DEGREE,
+            sh_degree=sh_degree,
             packed=True,
             near_plane=0.01, far_plane=1000.0,
             render_mode="RGB",

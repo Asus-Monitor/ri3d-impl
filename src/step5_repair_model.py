@@ -130,6 +130,19 @@ def generate_leave_one_out_data(cfg: RI3DConfig):
     for c in per_view_counts:
         per_view_offsets.append(per_view_offsets[-1] + c)
 
+    # In-memory DC-only colors view of gaussians_init for the LOO data-gen.
+    # All renders below use sh_degree=0, so SH coefs 1-15 receive no gradient
+    # and stay at exactly zero — slicing the colors *parameter* to (N, 1, 3)
+    # is bit-identical in render output but shrinks fused Adam's state on
+    # the colors group ~16× (the largest of the 5 param groups by far at
+    # typical N — colors went from (N, 16, 3) to (N, 1, 3)). The on-disk
+    # init_gaussians.pt is untouched; step6/step8 still load full SH for
+    # view-dependent color in the final 3DGS optimization.
+    gaussians_init_dc = {
+        **gaussians_init,
+        "colors": gaussians_init["colors"][:, :1, :].contiguous(),
+    }
+
     def _run_phase(model, view_eval_count: int, step_to_idx, snapshot_specs,
                     desc: str):
         """Run one LOO phase as K-batched gsplat steps.
@@ -165,10 +178,17 @@ def generate_leave_one_out_data(cfg: RI3DConfig):
             if outer < n_outer:
                 snap_at_outer.setdefault(outer, []).append((ve, tag))
 
+        # SH degree 0 throughout: init writes DC only, so with sh_degree=0
+        # in render_loss_image the higher-order SH coefs never receive
+        # gradient and stay at exactly zero. Snapshots that downstream code
+        # might render at any SH degree see the same pixels (multiply-by-zero),
+        # so this is bit-identical to sh_degree=3 here, with ~16x less SH
+        # eval work in the rasterizer kernel.
         for outer in tqdm(range(n_outer), desc=desc):
             idx_t = idx_grid[outer]                       # (K_views,)
             img = model.render_loss_image(
                 w2c_all[idx_t], loo_K_all[idx_t], loo_H, loo_W,
+                sh_degree=0,
             )                                              # (K, loo_H, loo_W, 3)
             loss = F.l1_loss(img, gt_loo_stack[idx_t])
             loss.backward()
@@ -180,8 +200,10 @@ def generate_leave_one_out_data(cfg: RI3DConfig):
             with torch.no_grad():
                 # Snapshots always at full target res from the held-out cam,
                 # so pair quality is independent of loo_render_scale or K.
-                r = model.render(w2c_lo, K_lo, H, W)
-                snap_img = r["image"].clamp(0, 1).cpu()
+                snap_img = model.render_loss_image(
+                    w2c_lo.unsqueeze(0), K_lo.unsqueeze(0), H, W,
+                    sh_degree=0,
+                )[0].clamp(0, 1).cpu()
             for _ve, tag in snaps:
                 all_pairs.append((snap_img, clean_cpu))
                 all_tags.append(tag)
@@ -203,7 +225,7 @@ def generate_leave_one_out_data(cfg: RI3DConfig):
         # renders never have black-bg holes. Other views' Gaussians drift,
         # producing splat-blob misalignment at the held-out cam — the
         # distribution Stage 1's first refresh sees.
-        blob_model = GaussianModel(gaussians_init, device)
+        blob_model = GaussianModel(gaussians_init_dc, device)
         blob_model.setup_optimizers(cfg)
         _run_phase(
             blob_model,
@@ -221,7 +243,7 @@ def generate_leave_one_out_data(cfg: RI3DConfig):
         lo_end = per_view_offsets[left_out_idx + 1]
         loo_gaussians = {
             k: torch.cat([v[:lo_start], v[lo_end:]], dim=0)
-            for k, v in gaussians_init.items()
+            for k, v in gaussians_init_dc.items()
         }
         model = GaussianModel(loo_gaussians, device)
         model.setup_optimizers(cfg)
@@ -303,7 +325,7 @@ def generate_leave_one_out_data(cfg: RI3DConfig):
     # Uses ONLY the 3 source views, no extra dataset images required.
     n_before = len(all_pairs)
     generate_l2o_trail_pairs(
-        cfg, all_pairs, all_tags, gaussians_init,
+        cfg, all_pairs, all_tags, gaussians_init_dc,
         w2c_all, K_all, loo_K_all,
         gt_images_render, gt_gpu_loo,
         per_view_offsets,
@@ -407,7 +429,8 @@ def generate_l2o_trail_pairs(cfg: RI3DConfig, all_pairs: list, all_tags: list,
             vmats_j = Kmats_j = None
 
         for step in tqdm(range(max_step), desc=f"  L2O view {i}"):
-            img = model.render_loss_image(vmat_i, Kmat_i, loo_H, loo_W)
+            img = model.render_loss_image(vmat_i, Kmat_i, loo_H, loo_W,
+                                            sh_degree=0)
             loss = F.l1_loss(img, gt_i)
             loss.backward()
             model.optimizer_step()
@@ -426,6 +449,10 @@ def generate_l2o_trail_pairs(cfg: RI3DConfig, all_pairs: list, all_tags: list,
 
                 # One batched rasterization renders ALL j views in a single
                 # gsplat call → 1 kernel launch instead of (n_src - 1).
+                # sh_degree=0: bg slice is gaussians_init (DC-only) and the
+                # trained slice was supervised via render_loss_image with
+                # sh_degree=0, so higher-order SH coefs are exactly zero on
+                # both — degree 0 here is bit-identical to degree 3.
                 render_colors, _, _ = rasterization(
                     means=comp_means,
                     quats=comp_quats,
@@ -435,7 +462,7 @@ def generate_l2o_trail_pairs(cfg: RI3DConfig, all_pairs: list, all_tags: list,
                     viewmats=vmats_j,
                     Ks=Kmats_j,
                     width=W, height=H,
-                    sh_degree=3,
+                    sh_degree=0,
                     packed=True,
                     near_plane=0.01, far_plane=1000.0,
                     render_mode="RGB",
