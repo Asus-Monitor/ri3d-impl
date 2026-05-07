@@ -2,9 +2,10 @@
 set -uo pipefail
 
 SERVER="${SERVER:-}"
-SSH_PORT="${SSH_PORT:-27406}"
+USERT="${USERT:-root}"
+SSH_PORT="${SSH_PORT:-58169}"
 SSH_KEY="${SSH_KEY:-$HOME/.ssh/id_ed25519}"
-REMOTE_DIR="${REMOTE_DIR:-workspace/ri3d}"
+REMOTE_DIR="${REMOTE_DIR:-/workspace/ri3d}"
 
 if [[ -z "$SERVER" ]]; then
     echo "error: set SERVER (e.g. SERVER=1.2.3.4 $0 ...)" >&2
@@ -24,7 +25,7 @@ mkdir -p "$LOCAL_BASE"
 LOCAL_BASE="$(cd "$LOCAL_BASE" && pwd)"
 SSH_CMD="ssh -p $SSH_PORT -i $SSH_KEY"
 
-$SSH_CMD "root@$SERVER" '
+$SSH_CMD "$USERT@$SERVER" '
     command -v rsync >/dev/null 2>&1 || {
         echo "installing rsync on remote..." >&2
         if command -v apt-get >/dev/null 2>&1; then apt-get update -qq && apt-get install -y -qq rsync;
@@ -47,8 +48,8 @@ for raw in "$@"; do
     mkdir -p "$local_dest"
     echo "==> $sub"
     if ! rsync -avz --human-readable \
-            -e "$SSH_CMD" \
-            "root@$SERVER:$REMOTE_DIR/$sub/" "$local_dest/"; then
+        -e "$SSH_CMD" \
+        "$USERT@$SERVER:$REMOTE_DIR/$sub/" "$local_dest/"; then
         echo "  rsync failed for $sub" >&2
         fail=1
     fi

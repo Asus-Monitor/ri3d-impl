@@ -2,17 +2,21 @@
 set -euo pipefail
 
 SERVER="${SERVER:-}"
-SSH_PORT="${SSH_PORT:-27406}"
+USERT="${USERT:-root}"
+SSH_PORT="${SSH_PORT:-58169}"
 SSH_KEY="${SSH_KEY:-$HOME/.ssh/id_ed25519}"
-REMOTE_DIR="${REMOTE_DIR:-workspace/ri3d}"
+REMOTE_DIR="${REMOTE_DIR:-/workspace/ri3d}"
 SCENE="${SCENE:-}"
 N_VIEWS="${N_VIEWS:-3}"
 
 FORCE=0
 while getopts "f" opt; do
     case $opt in
-        f) FORCE=1 ;;
-        *) echo "usage: $0 [-f] [extra_path ...]" >&2; exit 1 ;;
+    f) FORCE=1 ;;
+    *)
+        echo "usage: $0 [-f] [extra_path ...]" >&2
+        exit 1
+        ;;
     esac
 done
 shift $((OPTIND - 1))
@@ -29,9 +33,10 @@ SSH_CMD="ssh -p $SSH_PORT -i $SSH_KEY"
 
 SELECTED=""
 if [[ -n "$SCENE" ]]; then
-# Mirrors src/step1_dust3r.py:select_views() so the server picks the same files.
-# Reimplemented in stdlib-only python to avoid pulling in torch/numpy here.
-SELECTED=$(SCENE="$SCENE" N_VIEWS="$N_VIEWS" PROJECT_ROOT="$REPO_ROOT" python3 - <<'PY'
+    # Mirrors src/step1_dust3r.py:select_views() so the server picks the same files.
+    # Reimplemented in stdlib-only python to avoid pulling in torch/numpy here.
+    SELECTED=$(
+        SCENE="$SCENE" N_VIEWS="$N_VIEWS" PROJECT_ROOT="$REPO_ROOT" python3 - <<'PY'
 import os
 from pathlib import Path
 
@@ -86,7 +91,7 @@ if views_txt.exists():
 for p in selected:
     print(p.relative_to(PROJECT_ROOT))
 PY
-)
+    )
     if [[ -z "$SELECTED" ]]; then
         echo "error: view selection produced no files" >&2
         exit 1
@@ -95,7 +100,7 @@ PY
     echo "$SELECTED" | sed 's/^/  /'
 fi
 
-$SSH_CMD "root@$SERVER" '
+$SSH_CMD "$USERT@$SERVER" '
     command -v rsync >/dev/null 2>&1 || {
         echo "installing rsync on remote..." >&2
         if command -v apt-get >/dev/null 2>&1; then apt-get update -qq && apt-get install -y -qq rsync;
@@ -106,21 +111,21 @@ $SSH_CMD "root@$SERVER" '
         fi
     }
 '
-$SSH_CMD "root@$SERVER" "mkdir -p $REMOTE_DIR"
+$SSH_CMD "$USERT@$SERVER" "mkdir -p $REMOTE_DIR"
 
 # Codebase: respect .gitignore (which already excludes dataset/) and skip .git/.
 rsync -avz --human-readable \
     --filter=':- .gitignore' \
     --exclude='.git/' \
     -e "$SSH_CMD" \
-    "$REPO_ROOT/" "root@$SERVER:$REMOTE_DIR/"
+    "$REPO_ROOT/" "$USERT@$SERVER:$REMOTE_DIR/"
 
 # Selected dataset images: rsync creates dataset/<scene>/ on the remote.
 if [[ -n "$SELECTED" ]]; then
     rsync -avz --human-readable \
         --files-from=<(echo "$SELECTED") \
         -e "$SSH_CMD" \
-        "$REPO_ROOT/" "root@$SERVER:$REMOTE_DIR/"
+        "$REPO_ROOT/" "$USERT@$SERVER:$REMOTE_DIR/"
 fi
 
 # Extra positional paths: send each one preserving its relative location.
@@ -134,7 +139,8 @@ if [[ ${#EXTRA_PATHS[@]} -gt 0 ]]; then
         echo "(extra paths: -f, will overwrite remote)"
     fi
     for raw in "${EXTRA_PATHS[@]}"; do
-        sub="${raw#/}"; sub="${sub%/}"
+        sub="${raw#/}"
+        sub="${sub%/}"
         [[ -z "$sub" ]] && continue
         src="$REPO_ROOT/$sub"
         if [[ ! -e "$src" ]]; then
@@ -143,16 +149,16 @@ if [[ ${#EXTRA_PATHS[@]} -gt 0 ]]; then
         fi
         echo "==> $sub"
         if [[ -d "$src" ]]; then
-            $SSH_CMD "root@$SERVER" "mkdir -p $REMOTE_DIR/$sub"
+            $SSH_CMD "$USERT@$SERVER" "mkdir -p $REMOTE_DIR/$sub"
             rsync -avz --human-readable "${extra_flags[@]}" \
                 -e "$SSH_CMD" \
-                "$src/" "root@$SERVER:$REMOTE_DIR/$sub/"
+                "$src/" "$USERT@$SERVER:$REMOTE_DIR/$sub/"
         else
             parent="$(dirname "$sub")"
-            $SSH_CMD "root@$SERVER" "mkdir -p $REMOTE_DIR/$parent"
+            $SSH_CMD "$USERT@$SERVER" "mkdir -p $REMOTE_DIR/$parent"
             rsync -avz --human-readable "${extra_flags[@]}" \
                 -e "$SSH_CMD" \
-                "$src" "root@$SERVER:$REMOTE_DIR/$sub"
+                "$src" "$USERT@$SERVER:$REMOTE_DIR/$sub"
         fi
     done
 fi
