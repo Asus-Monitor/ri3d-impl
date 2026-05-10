@@ -205,7 +205,14 @@ def generate_leave_one_out_data(cfg: RI3DConfig):
     # (N, loo_H, loo_W, 3) backing for K>1 batched-camera training, where
     # we gather gts via tensor indexing inside the hot loop.
     gt_loo_stack = torch.stack(gt_gpu_loo)
-    K_views = max(1, int(cfg.loo_views_per_step))
+
+    # K override semantics: None = auto (caller picks per phase via _K_for);
+    # int = use that value globally regardless of pool size.
+    _K_override = cfg.loo_views_per_step
+    def _K_for(pool_size: int) -> int:
+        if _K_override is not None and _K_override > 0:
+            return max(1, int(_K_override))
+        return max(1, pool_size)
 
     # Three-phase snapshot schedule covering the full "progressively refined"
     # range the paper §4.2 describes:
@@ -281,7 +288,10 @@ def generate_leave_one_out_data(cfg: RI3DConfig):
                           f"{props.total_memory / 1e9:.1f} GB VRAM)")
         report.append(f"torch: {torch.__version__} | cuda: "
                       f"{torch.version.cuda}")
-        report.append(f"K_views: {K_views} | loo_render_scale: "
+        K_blob = _K_for(n_images - 1)
+        K_main = _K_for(n_images)
+        report.append(f"K_views: blob={K_blob} main/polish={K_main} "
+                      f"(override={_K_override}) | loo_render_scale: "
                       f"{cfg.loo_render_scale} (loo={loo_H}x{loo_W}, "
                       f"full={H}x{W})")
         report.append(f"loo_initial_iters: {cfg.loo_initial_iters} | "
@@ -296,23 +306,19 @@ def generate_leave_one_out_data(cfg: RI3DConfig):
         n_iters_blob = 125
         idx_blob = torch.tensor(
             [train_indices_0[s % n_train_0]
-             for s in range(n_iters_blob * K_views)],
+             for s in range(n_iters_blob * K_blob)],
             device=device, dtype=torch.long,
-        ).view(n_iters_blob, K_views)
+        ).view(n_iters_blob, K_blob)
         blob_model = GaussianModel(gaussians_init_dc, device)
         blob_model.setup_optimizers(cfg)
         _profile_inner_loop(
             "blob (full init, N-1 train cycle)",
             blob_model, w2c_all, loo_K_all, gt_loo_stack,
-            idx_blob, loo_H, loo_W, K_views, report,
+            idx_blob, loo_H, loo_W, K_blob, report,
         )
         del blob_model
         torch.cuda.empty_cache()
 
-        # Phase 2/3: main_loo + polish — stripped init, all-views regime.
-        # Profile post-warmup steady state (the regime that dominates wall
-        # clock). Polish reuses the model so its profile section captures
-        # the same workload at a "more converged" gradient state.
         lo_start = per_view_offsets[0]
         lo_end = per_view_offsets[1]
         loo_gaussians_0 = {
@@ -324,18 +330,18 @@ def generate_leave_one_out_data(cfg: RI3DConfig):
         n_iters_main = 125
         idx_main = torch.tensor(
             [all_indices[s % n_images]
-             for s in range(n_iters_main * K_views)],
+             for s in range(n_iters_main * K_main)],
             device=device, dtype=torch.long,
-        ).view(n_iters_main, K_views)
+        ).view(n_iters_main, K_main)
         _profile_inner_loop(
             "main_loo (stripped, all-views post-warmup)",
             main_model, w2c_all, loo_K_all, gt_loo_stack,
-            idx_main, loo_H, loo_W, K_views, report,
+            idx_main, loo_H, loo_W, K_main, report,
         )
         _profile_inner_loop(
             "polish (same model, ~more converged)",
             main_model, w2c_all, loo_K_all, gt_loo_stack,
-            idx_main, loo_H, loo_W, K_views, report,
+            idx_main, loo_H, loo_W, K_main, report,
         )
         del main_model
         torch.cuda.empty_cache()
@@ -390,53 +396,44 @@ def generate_leave_one_out_data(cfg: RI3DConfig):
         return []
 
     def _run_phase(model, view_eval_count: int, step_to_idx, snapshot_specs,
-                    desc: str):
+                    desc: str, K_views: int):
         """Run one LOO phase as K-batched gsplat steps.
 
         view_eval_count is the total number of single-view supervisions the
-        phase would perform at K=1 (== the original `for step in range(n)`
-        upper bound). With K = cfg.loo_views_per_step, we collapse K
-        view-evaluations into one optimizer step: render K cameras in a
-        single gsplat call, average the L1 loss, do one backward + one
-        Adam step. Same total view-evals, K× fewer optimizer steps and
-        K× larger rasterization launches — the lever for the 5090's
-        kernel-launch-bound 80% utilization.
+        phase would perform at K=1. K_views collapses K view-evaluations
+        into one optimizer step: render K cameras in a single gsplat call,
+        average the L1 loss, do one backward + one Adam step. Same total
+        view-evals, K× fewer optimizer steps.
 
         snapshot_specs: list of (ve_within_phase, full_tag_string). The
         view-eval index drives outer-step lookup; the tag is appended
         verbatim, so callers control the on-disk format.
         """
-        n_outer = view_eval_count // K_views
+        # Ceil division so the loop covers all of view_eval_count (the last
+        # batch may overrun by up to K-1 view-evals via step_to_idx's modulo
+        # cycle — negligible). Floor would silently drop snapshots whose ve
+        # falls in the truncated remainder, e.g. blob ve=2500 at K>1.
+        n_outer = (view_eval_count + K_views - 1) // K_views
         if n_outer == 0:
             return
 
-        # Pre-materialize the (n_outer, K) view-index tensor on device once
-        # — Python branching for the schedule is hoisted out of the inner
-        # loop entirely.
         idx_flat = [step_to_idx(s) for s in range(n_outer * K_views)]
         idx_grid = torch.tensor(idx_flat, device=device, dtype=torch.long
                                   ).view(n_outer, K_views)
 
-        # outer_step → list of (ve, tag) snapshots that fire after it.
         snap_at_outer: dict[int, list] = {}
         for ve, tag in snapshot_specs:
             outer = ve // K_views
             if outer < n_outer:
                 snap_at_outer.setdefault(outer, []).append((ve, tag))
 
-        # SH degree 0 throughout: init writes DC only, so with sh_degree=0
-        # in render_loss_image the higher-order SH coefs never receive
-        # gradient and stay at exactly zero. Snapshots that downstream code
-        # might render at any SH degree see the same pixels (multiply-by-zero),
-        # so this is bit-identical to sh_degree=3 here, with ~16x less SH
-        # eval work in the rasterizer kernel.
         with tqdm(total=n_outer * K_views, desc=desc) as pbar:
             for outer in range(n_outer):
-                idx_t = idx_grid[outer]                       # (K_views,)
+                idx_t = idx_grid[outer]
                 img = model.render_loss_image(
                     w2c_all[idx_t], loo_K_all[idx_t], loo_H, loo_W,
                     sh_degree=0,
-                )                                              # (K, loo_H, loo_W, 3)
+                )
                 loss = F.l1_loss(img, gt_loo_stack[idx_t])
                 loss.backward()
                 model.optimizer_step()
@@ -480,11 +477,16 @@ def generate_leave_one_out_data(cfg: RI3DConfig):
             snapshot_specs=[(s, f"loo_blob/{left_out_idx}@{s}")
                             for s in blob_steps],
             desc=f"  Blob {left_out_idx}",
+            K_views=_K_for(n_train),
         )
         del blob_model
         torch.cuda.empty_cache()
 
         # === Main LOO (heavy + light, stripped init — paper's LOO) ===
+        # Split at the re-add boundary so each phase's K can match its pool:
+        # pre-re-add cycles only N-1 train views (clean at K=N-1); post-re-add
+        # warmup-then-all-views cycles N (clean at K=N). Same model carries
+        # optimizer state across both phases.
         lo_start = per_view_offsets[left_out_idx]
         lo_end = per_view_offsets[left_out_idx + 1]
         loo_gaussians = {
@@ -494,32 +496,41 @@ def generate_leave_one_out_data(cfg: RI3DConfig):
         model = GaussianModel(loo_gaussians, device)
         model.setup_optimizers(cfg)
 
-        # First _loo_warmup_iters post-re-add iters train on the left-out
-        # view alone so opacity gradients flow into its novel regions before
-        # any snapshot is taken.
         _loo_warmup_iters = 35
         _re_add_local = cfg.loo_initial_iters
-        _warmup_end = _re_add_local + _loo_warmup_iters
 
-        def _loo_idx(s, _train=train_indices, _all=all_indices,
-                     _re=_re_add_local, _wend=_warmup_end,
-                     _lo=left_out_idx, _nt=n_train, _ni=n_images):
-            if s < _re:
-                return _train[s % _nt]
-            if s < _wend:
+        # Phase A: pre-re-add — train-pool only, no snapshots.
+        _run_phase(
+            model,
+            view_eval_count=_re_add_local,
+            step_to_idx=lambda s, _t=train_indices, _nt=n_train: _t[s % _nt],
+            snapshot_specs=[],
+            desc=f"  LOO[pre] {left_out_idx}",
+            K_views=_K_for(n_train),
+        )
+
+        # Phase B: post-re-add — single-view warmup then all-views cycle.
+        # Phase-relative s_b: s_b < _w → held-out only; else cycle all views,
+        # preserving the original absolute-s cycle phase via the +_re offset.
+        def _loo_post_idx(s_b, _w=_loo_warmup_iters, _lo=left_out_idx,
+                          _all=all_indices, _ni=n_images, _re=_re_add_local):
+            if s_b < _w:
                 return _lo
-            return _all[s % _ni]
+            return _all[(s_b + _re) % _ni]
 
-        loo_specs = (
-            [(s, f"loo_heavy/{left_out_idx}@{s}") for s in heavy_steps]
-            + [(s, f"loo_light/{left_out_idx}@{s}") for s in light_steps]
+        post_specs = (
+            [(s - _re_add_local, f"loo_heavy/{left_out_idx}@{s}")
+             for s in heavy_steps]
+            + [(s - _re_add_local, f"loo_light/{left_out_idx}@{s}")
+               for s in light_steps]
         )
         _run_phase(
             model,
-            view_eval_count=cfg.loo_total_iters,
-            step_to_idx=_loo_idx,
-            snapshot_specs=loo_specs,
-            desc=f"  LOO {left_out_idx}",
+            view_eval_count=cfg.loo_total_iters - _re_add_local,
+            step_to_idx=_loo_post_idx,
+            snapshot_specs=post_specs,
+            desc=f"  LOO[post] {left_out_idx}",
+            K_views=_K_for(n_images),
         )
 
         # === Polish phase: subtle-corruption pairs ===
@@ -537,17 +548,10 @@ def generate_leave_one_out_data(cfg: RI3DConfig):
             ).astype(int).tolist()
             polish_max = max(polish_steps) + 1
 
-            # Same step_to_idx semantics as the all-views section of the main
-            # loop, offset so view-eval `s` corresponds to polish step
-            # `s - polish_start` (which then cycles all_indices).
             def _polish_idx(s, _all=all_indices, _ni=n_images,
                             _ps=polish_start):
                 return _all[(s - _ps) % _ni]
 
-            # Snapshot ve is RELATIVE to the phase start so _run_phase's
-            # `ve // K_views` lookup works; the tag still embeds the
-            # absolute view-eval `s` (matching the on-disk format from
-            # before this rewrite).
             polish_specs = [(s - polish_start,
                              f"loo_polish/{left_out_idx}@{s}")
                             for s in polish_steps]
@@ -558,6 +562,7 @@ def generate_leave_one_out_data(cfg: RI3DConfig):
                 step_to_idx=lambda s: _polish_idx(s + polish_start),
                 snapshot_specs=polish_specs,
                 desc=f"  Polish {left_out_idx}",
+                K_views=_K_for(n_images),
             )
 
         del model
