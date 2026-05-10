@@ -430,29 +430,29 @@ def generate_leave_one_out_data(cfg: RI3DConfig):
         # might render at any SH degree see the same pixels (multiply-by-zero),
         # so this is bit-identical to sh_degree=3 here, with ~16x less SH
         # eval work in the rasterizer kernel.
-        for outer in tqdm(range(n_outer), desc=desc):
-            idx_t = idx_grid[outer]                       # (K_views,)
-            img = model.render_loss_image(
-                w2c_all[idx_t], loo_K_all[idx_t], loo_H, loo_W,
-                sh_degree=0,
-            )                                              # (K, loo_H, loo_W, 3)
-            loss = F.l1_loss(img, gt_loo_stack[idx_t])
-            loss.backward()
-            model.optimizer_step()
-
-            snaps = snap_at_outer.get(outer)
-            if snaps is None:
-                continue
-            with torch.no_grad():
-                # Snapshots always at full target res from the held-out cam,
-                # so pair quality is independent of loo_render_scale or K.
-                snap_img = model.render_loss_image(
-                    w2c_lo.unsqueeze(0), K_lo.unsqueeze(0), H, W,
+        with tqdm(total=n_outer * K_views, desc=desc) as pbar:
+            for outer in range(n_outer):
+                idx_t = idx_grid[outer]                       # (K_views,)
+                img = model.render_loss_image(
+                    w2c_all[idx_t], loo_K_all[idx_t], loo_H, loo_W,
                     sh_degree=0,
-                )[0].clamp(0, 1).cpu()
-            for _ve, tag in snaps:
-                all_pairs.append((snap_img, clean_cpu))
-                all_tags.append(tag)
+                )                                              # (K, loo_H, loo_W, 3)
+                loss = F.l1_loss(img, gt_loo_stack[idx_t])
+                loss.backward()
+                model.optimizer_step()
+                pbar.update(K_views)
+
+                snaps = snap_at_outer.get(outer)
+                if snaps is None:
+                    continue
+                with torch.no_grad():
+                    snap_img = model.render_loss_image(
+                        w2c_lo.unsqueeze(0), K_lo.unsqueeze(0), H, W,
+                        sh_degree=0,
+                    )[0].clamp(0, 1).cpu()
+                for _ve, tag in snaps:
+                    all_pairs.append((snap_img, clean_cpu))
+                    all_tags.append(tag)
 
     for left_out_idx in range(n_images):
         name = Path(image_paths[left_out_idx]).stem
